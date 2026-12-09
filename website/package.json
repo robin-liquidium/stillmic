@@ -5,12 +5,12 @@
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",
-    "preview": "bun run build && wrangler dev",
+    "preview": "cf dev",
     "check": "bun check --no-script && astro check",
     "lint": "bun lint --no-script",
     "fmt": "bun fmt --no-script && prettier --write 'src/**/*.astro'",
     "fmt:check": "bun fmt --check --no-script && prettier --check 'src/**/*.astro'",
-    "deploy": "bun run build && wrangler deploy",
+    "deploy": "cf build && cf deploy --prebuilt --force",
     "lint:fix": "bun lint --no-script --fix"
   },
   "dependencies": {
@@ -21,9 +21,10 @@
     "@astrojs/check": "0.9.10",
     "@astrojs/sitemap": "3.7.4",
     "bun": "1.4.4-canary.20261102.1",
+    "cf": "^1.0.0",
     "prettier": "3.9.6",
     "prettier-plugin-astro": "1.0.0",
     "typescript": "6",
-    "wrangler": "4.154.0"
+    "wrangler": "^4.172.1"
   }
 }
