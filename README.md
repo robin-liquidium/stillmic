@@ -81,11 +81,13 @@ You can pick them in the menu, but this hasn't been tested much yet. Using a Blu
 Choose **Uninstall Stillmic Mic…** from the menu, quit, then delete the app.
 
 <!-- release:start -->
-### Latest release: 0.1.0
+### Latest release: 0.2.0
 
-- First release: real-time microphone noise removal for any Mac app, running entirely on your Mac.
-- Standard and Aggressive modes, switchable from the menu bar.
-- The virtual mic installs from the menu, and audio only runs while an app is using it.
+- Simplified the menu to a single Noise Removal on/off switch and removed Aggressive mode.
+- Direct shared-memory audio path to the Stillmic driver for lower latency and less system audio overhead (includes a driver update).
+- Faster noise removal engine with NEON optimizations and a dedicated pre-warmed audio thread, plus lower memory use.
+- Added an Input Channel picker for multi-channel USB and XLR audio interfaces.
+- Fixed dropouts from microphone clock drift, multi-minute lag after stalls, pre-mute speech replay, sleep/wake and audio restart recovery, denied microphone permission status, and mid-call update relaunches.
 <!-- release:end -->
 
 ## Build from source
