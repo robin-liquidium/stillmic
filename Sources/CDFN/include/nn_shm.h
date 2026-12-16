@@ -47,6 +47,7 @@ typedef struct {
     uint64_t read_pos;
     uint64_t last_write_pos;
     uint32_t stale_frames;
+    bool has_started;
     bool primed;
     float fill_avg;
     float last;
@@ -99,6 +100,7 @@ static inline void nn_shm_write(nn_shm_ring *shm, const float *mono, uint32_t n)
 }
 
 static inline void nn_shm_consumer_reset(nn_shm_consumer *c) {
+    c->has_started = false;
     c->primed = false;
     c->fill_avg = 0.f;
     c->last = 0.f;
@@ -152,13 +154,25 @@ static inline int nn_shm_pull_stereo(nn_shm_consumer *c, const nn_shm_ring *shm,
     if (hw > NN_SHM_RING_FRAMES - frames) hw = NN_SHM_RING_FRAMES - frames;
 
     if (!c->primed) {
-        if (w < target) {
-            memset(dst, 0, (size_t)frames * 2 * sizeof(float));
-            return 0;
+        if (!c->has_started) {
+            if (w < target) {
+                memset(dst, 0, (size_t)frames * 2 * sizeof(float));
+                return 0;
+            }
+            c->read_pos = w - target;
+            c->has_started = true;
+        } else {
+            // Re-priming after an underrun: never rewind read_pos into already-consumed audio.
+            if (w < c->read_pos || (w - c->read_pos) < target) {
+                memset(dst, 0, (size_t)frames * 2 * sizeof(float));
+                return 0;
+            }
+            if (w - c->read_pos > target) {
+                c->read_pos = w - target;
+            }
         }
-        c->read_pos = w - target;
         c->primed = true;
-        c->fill_avg = (float)target;
+        c->fill_avg = (float)(w - c->read_pos);
     }
 
     if (w < c->read_pos) {

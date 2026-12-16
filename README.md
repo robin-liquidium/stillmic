@@ -26,7 +26,7 @@ Stillmic adds a microphone called **Stillmic** to your Mac. Pick it in Zoom, Mee
 - **Light:** the model is hand-ported to C with no machine learning framework. See the numbers below.
 - **Idle means idle:** the noise engine only runs while an app is using the Stillmic mic. Otherwise it's asleep, measured at 0.0% CPU.
 - **Private:** audio is processed on your Mac and never stored or sent. There are no analytics.
-- **Simple:** a menu bar icon with on/off, a mode, and a mic picker.
+- **Simple:** a menu bar icon with on/off and a mic picker.
 
 ## Install
 
@@ -40,29 +40,20 @@ Stillmic adds a microphone called **Stillmic** to your Mac. Pick it in Zoom, Mee
 
 Stillmic starts at login by default, because the Stillmic mic is silent while the app isn't running. You can turn that off in the menu.
 
-## Modes
-
-| Mode | What it does |
-|---|---|
-| **Standard** | The default. Smoother voice. |
-| **Aggressive** | Cuts harder between words and uses less CPU in a quiet room, but can make your voice sound more processed. |
-
-Switch from the menu without restarting anything. Which one sounds better varies by voice and microphone, so try both.
-
 ## How light is it?
 
 Measured on one M4 Pro on battery. The live CPU figures below are percent of one core.
 
 | | Stillmic |
 |---|---|
-| CPU during a real call, Standard mode | about 6–10% |
+| CPU during a real call | about 6–10% |
 | Memory during a real call | about 23 MB |
 | CPU when no app is using the mic | 0.0% |
 | Latency, mic to app, including the model's 30 ms | about 80 ms |
 
 macOS's own audio service (`coreaudiod`) uses CPU on top of that, about 7–15% in testing.
 
-The engine matches the official DeepFilterNet implementation to within a couple of 16-bit steps in its Aggressive mode, and that's checked by `swift test`.
+The engine matches the official DeepFilterNet implementation to within a couple of 16-bit steps under libDF's reference thresholds, checked by `swift test`.
 
 ## Privacy and permissions
 

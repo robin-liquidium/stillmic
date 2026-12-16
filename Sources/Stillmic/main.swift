@@ -158,11 +158,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         set { defaults.set(newValue, forKey: "enabled") }
     }
 
-    private var aggressive: Bool {
-        get { defaults.bool(forKey: "aggressive") }
-        set { defaults.set(newValue, forKey: "aggressive") }
-    }
-
     init(pipeline: OpaquePointer) {
         self.pipeline = pipeline
     }
@@ -197,7 +192,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         }
 
         nn_pipeline_set_enabled(pipeline, enabled)
-        nn_pipeline_set_aggressive(pipeline, aggressive)
         registerSystemListeners()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -483,18 +477,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         toggle.state = enabled ? .on : .off
         menu.addItem(toggle)
 
-        let modes = NSMenu()
-        for (title, value) in [("Standard", false), ("Aggressive", true)] {
-            let item = NSMenuItem(title: title, action: #selector(selectMode(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = value
-            item.state = value == aggressive ? .on : .off
-            modes.addItem(item)
-        }
-        let modeItem = NSMenuItem(title: "Mode", action: nil, keyEquivalent: "")
-        modeItem.submenu = modes
-        menu.addItem(modeItem)
-
         let mics = NSMenu()
         let availableMics = inputDevices()
         let selectedMic = preferredMic()
@@ -683,11 +665,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         enabled.toggle()
         nn_pipeline_set_enabled(pipeline, enabled)
         updateIcon()
-    }
-
-    @objc private func selectMode(_ sender: NSMenuItem) {
-        aggressive = sender.representedObject as? Bool ?? false
-        nn_pipeline_set_aggressive(pipeline, aggressive)
     }
 
     @objc private func selectMic(_ sender: NSMenuItem) {

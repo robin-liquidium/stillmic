@@ -50,10 +50,18 @@ static void test_stale_crash_timeout(void) {
     float out[480 * 2];
     bool stale = false;
 
-    // Simulate writer dying (active stays 1, write_pos freezes) for >250 ms.
+    // Simulate writer dying (active stays 1, write_pos freezes).
+    // Once buffered audio is consumed and underrun occurs, subsequent pulls must NEVER rewind
+    // and replay already-consumed speech before the 250 ms stale timeout.
+    bool saw_underrun = false;
     for (int k = 0; k < 30; k++) {
-        nn_shm_pull_stereo(&c, shm, out, 480, &stale);
+        int u = nn_shm_pull_stereo(&c, shm, out, 480, &stale);
+        if (saw_underrun) {
+            CHECK(out[0] == 0.f && out[959] == 0.f, "re-priming with frozen writer must not replay speech");
+        }
+        if (u != 0) saw_underrun = true;
     }
+    CHECK(saw_underrun, "frozen writer eventually underruns");
     CHECK(stale, "frozen writer marks stale after >250 ms");
     CHECK(out[0] == 0.f && out[959] == 0.f, "frozen writer outputs silence");
     free(shm);

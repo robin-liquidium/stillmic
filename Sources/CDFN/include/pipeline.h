@@ -22,8 +22,6 @@ bool nn_pipeline_using_shm(const nn_pipeline_t *p);
 /// false passes the mic through unprocessed. Safe to call while running.
 void nn_pipeline_set_enabled(nn_pipeline_t *p, bool enabled);
 
-void nn_pipeline_set_aggressive(nn_pipeline_t *p, bool aggressive);
-
 /// 0 mixes the first two input channels (default); 1..N selects that 1-based input channel.
 /// Safe to call while running.
 void nn_pipeline_set_channel(nn_pipeline_t *p, int channel);

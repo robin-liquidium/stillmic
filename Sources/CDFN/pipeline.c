@@ -560,10 +560,6 @@ bool nn_pipeline_using_shm(const nn_pipeline_t *p) {
 
 void nn_pipeline_set_enabled(nn_pipeline_t *p, bool enabled) { atomic_store(&p->enabled, enabled); }
 
-void nn_pipeline_set_aggressive(nn_pipeline_t *p, bool aggressive) {
-    dfn_set_mode(p->dfn, aggressive ? DFN_AGGRESSIVE : DFN_STANDARD);
-}
-
 void nn_pipeline_set_channel(nn_pipeline_t *p, int channel) {
     atomic_store_explicit(&p->channel, channel < 0 ? 0 : channel, memory_order_relaxed);
 }
