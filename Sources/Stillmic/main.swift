@@ -601,7 +601,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         let staged = shellQuote(installedDriver + ".new")
         let backup = shellQuote(installedDriver + ".old")
         #if STILLMIC_RELEASE_SIGNING
-        let req = shellQuote("identifier \"build.robin.stillmic.driver\" and anchor apple generic and certificate leaf[subject.OU] = \"\(releaseTeamID)\"")
+        let req = shellQuote("=identifier \"build.robin.stillmic.driver\" and anchor apple generic and certificate leaf[subject.OU] = \"\(releaseTeamID)\"")
         let verifyCmd = "/usr/bin/codesign --verify --strict -R \(req) \(staged)"
         #else
         let verifyCmd = "/usr/bin/codesign --verify --strict \(staged)"
