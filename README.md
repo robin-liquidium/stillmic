@@ -103,7 +103,7 @@ Choose **Uninstall Stillmic Mic…** from the menu, quit, then delete the app.
 git clone https://github.com/robin-liquidium/stillmic.git
 cd stillmic
 swift test
-script/build_and_run.sh --build
+STILLMIC_SIGNING_IDENTITY=- script/build_and_run.sh --build
 ```
 
 `script/build_and_run.sh` with no flag also replaces and launches `/Applications/Stillmic.app`. Install the virtual mic from the app's menu. Release packaging and notarization are in [RELEASING.md](RELEASING.md).

@@ -67,7 +67,7 @@ const duration = `0:${String(Math.round(demo.seconds)).padStart(2, '0')}`;
 <script>
   const root = document.querySelector<HTMLElement>('.demo');
   if (root) {
-    const duration = Number(root.dataset.seconds);
+    let duration = Number(root.dataset.seconds);
     const playBtn = root.querySelector<HTMLButtonElement>('[data-play]')!;
     const toggle = root.querySelector<HTMLButtonElement>('[data-switch]')!;
     const wave = root.querySelector<HTMLElement>('[data-wave]')!;
@@ -87,6 +87,7 @@ const duration = `0:${String(Math.round(demo.seconds)).padStart(2, '0')}`;
     let lastBar = -1;
     let frame = 0;
     let loading = false;
+    let userToggled = false;
 
     const clock = (s: number) =>
       `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
@@ -137,6 +138,7 @@ const duration = `0:${String(Math.round(demo.seconds)).padStart(2, '0')}`;
             return context.decodeAudioData(await response.arrayBuffer());
           }),
         );
+        duration = buffers[0].duration || duration;
         ctx = context;
       } catch (error) {
         await context.close();
@@ -192,6 +194,7 @@ const duration = `0:${String(Math.round(demo.seconds)).padStart(2, '0')}`;
           root!.classList.remove('is-loading');
         }
         playing = true;
+        state.textContent = on ? 'Noise removed' : 'Original mic';
         root!.classList.add('is-playing');
         playBtn.setAttribute('aria-label', 'Pause');
         cancelAnimationFrame(frame);
@@ -218,7 +221,10 @@ const duration = `0:${String(Math.round(demo.seconds)).padStart(2, '0')}`;
     }
 
     playBtn.addEventListener('click', () => setPlaying(!playing));
-    toggle.addEventListener('click', () => setMode(!on));
+    toggle.addEventListener('click', () => {
+      userToggled = true;
+      setMode(!on);
+    });
     wave.addEventListener('click', (event) => {
       const box = wave.getBoundingClientRect();
       seek((event.clientX - box.left) / box.width);
@@ -247,7 +253,7 @@ const duration = `0:${String(Math.round(demo.seconds)).padStart(2, '0')}`;
           if (!entries[0].isIntersecting) return;
           observer.disconnect();
           setTimeout(() => {
-            if (!playing && !on) setMode(true);
+            if (!playing && !on && !userToggled) setMode(true);
           }, 900);
         },
         { threshold: 0.55 },

@@ -87,6 +87,42 @@ static void test_partial_block_straddles_write_end(void) {
     CHECK(out[2] == 0.0f && out[3] == 0.0f, "frames past writeEnd are silenced");
 }
 
+// CRITICAL (privacy): resuming writes after a gap must zero the skipped slots so the reader
+// never receives stale speech from an earlier wrap.
+static void test_discontinuity_gap_does_not_replay_stale_audio(void) {
+    float store[8]; nn_ring r;
+    nn_ring_init(&r, store, 8, 1);
+    nn_ring_clear(&r);
+    float old[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    nn_ring_write_at(&r, 0, old, 4);               // slots 0..3 hold old speech; writeEnd=4
+    float fresh[4] = { 9.0f, 8.0f, 7.0f, 6.0f };
+    nn_ring_write_at(&r, 12, fresh, 4);            // gap at 4..11 aliases slots 4..7 and 0..3!
+    float gap_out[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+    nn_ring_read_at(&r, 8, gap_out, 4);            // positions 8..11 alias slots 0..3
+    for (int i = 0; i < 4; i++) CHECK(gap_out[i] == 0.0f, "gap slots must be zeroed, not stale");
+    float fresh_out[4] = { 0 };
+    nn_ring_read_at(&r, 12, fresh_out, 4);
+    CHECK(memcmp(fresh, fresh_out, sizeof fresh) == 0, "fresh frames after gap must match");
+}
+
+// Resetting watermark without zeroing storage must still serve silence until newly written.
+static void test_reset_watermark_serves_silence(void) {
+    float store[8]; nn_ring r;
+    nn_ring_init(&r, store, 8, 1);
+    nn_ring_clear(&r);
+    float speech[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    nn_ring_write_at(&r, 0, speech, 8);
+    nn_ring_reset(&r);
+    float out[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    nn_ring_read_at(&r, 0, out, 8);
+    for (int i = 0; i < 8; i++) CHECK(out[i] == 0.0f, "reset watermark must serve silence");
+    float fresh[2] = { 42.0f, 43.0f };
+    nn_ring_write_at(&r, 4, fresh, 2);             // gap 0..3 must be zeroed
+    nn_ring_read_at(&r, 0, out, 6);
+    for (int i = 0; i < 4; i++) CHECK(out[i] == 0.0f, "pre-resume gap after reset must be silent");
+    CHECK(out[4] == 42.0f && out[5] == 43.0f, "post-reset write must match");
+}
+
 int main(void) {
     test_write_read_roundtrip();
     test_wraparound();
@@ -95,6 +131,8 @@ int main(void) {
     test_read_before_write_is_silent();
     test_stale_after_writer_stops_is_silent();
     test_partial_block_straddles_write_end();
+    test_discontinuity_gap_does_not_replay_stale_audio();
+    test_reset_watermark_serves_silence();
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("nn_ring: all tests passed\n");
     return 0;

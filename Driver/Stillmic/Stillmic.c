@@ -6,31 +6,38 @@
 // copied source — so it carries the project's MIT license, NOT the Apple Sample Code License,
 // and is explicitly NOT derived from BlackHole (GPL-3.0; reference reading only).
 //
-// Topology (see the plan's shared-contract table — these constants MUST match the Swift side):
+// Topology (these UIDs MUST match Sources/Stillmic/main.swift):
 //   • Visible INPUT-only device  "Stillmic"        (UID Stillmic:visible:48k2ch) → apps pick this.
 //   • Hidden  OUTPUT-only device "Stillmic Engine" (UID Stillmic:engine:48k2ch) → the app renders here.
 // Both devices share ONE loopback ring (nn_ring) and a per-device zero-timestamp clock
-// (nn_clock) anchored to a SINGLE host-time captured on the first StartIO, so the engine's
-// write sample-time axis and the mic's read sample-time axis coincide. The visible device's
-// 'srcm' (sourceMode) property selects loopback (0, A1 default) vs xpc shm (1, A2).
+// (nn_clock) anchored to a SINGLE host-time captured on the 0->1 StartIO transition, so the
+// engine's write sample-time axis and the mic's read sample-time axis coincide.
 //
 // Canonical buffer layout: ONE interleaved Float32 stereo stream [L0,R0,L1,R1,…]; ioMainBuffer
 // is passed straight into nn_ring (channels=2) with no de/interleave.
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <fcntl.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "nn_ring.h"
 #include "nn_clock.h"
+#include "nn_shm.h"
 
 #pragma mark - Shared contract constants
 
+#define kApp_BundleID           "build.robin.stillmic"
+#define kApp_TeamID             "5S5288W3R7"
 #define kPlugIn_BundleID        "build.robin.stillmic.driver"
 #define kManufacturerName       CFSTR("Robin Obermaier")
 
@@ -40,14 +47,10 @@
 #define kDeviceUID_Engine       CFSTR("Stillmic:engine:48k2ch")
 #define kModelUID               CFSTR("Stillmic:model:1")
 
-// sourceMode custom property. Use the char literal so the compiler computes the FourCharCode
-// (a hand-typed hex with a transposed digit fails SILENTLY and the A2 toggle never switches).
-#define kSourceModeSelector     ((AudioObjectPropertySelector)'srcm')   // == 0x7372636D
-
 static const Float64 kSampleRate          = 48000.0;
 static const UInt32  kChannels            = 2;
-static const UInt32  kZeroTimeStampPeriod = 8192;   // frames between zero timestamps (HAL contract)
-#define kRingFrames 65536u                          // power of two, ≥ 1s headroom at 48k (macro: sizes a real array)
+static const UInt32  kZeroTimeStampPeriod = 16384;  // >= 10923 required by AudioServerPlugIn.h
+#define kRingFrames 16384u                          // power of two, 341 ms headroom at 48 kHz (128 KB)
 
 enum {
     kObjectID_PlugIn               = kAudioObjectPlugInObject, // 1
@@ -61,21 +64,157 @@ enum {
 
 static AudioServerPlugInHostRef gHost = NULL;
 
-static pthread_mutex_t gStateMutex = PTHREAD_MUTEX_INITIALIZER;
-static UInt64   gAnchorHostTime = 0;
-static UInt32   gIOCount        = 0;       // devices currently running IO (anchors the shared clock)
-static bool     gMicRunning     = false;
-static bool     gEngineRunning  = false;
+static pthread_mutex_t  gStateMutex         = PTHREAD_MUTEX_INITIALIZER;
+static double           gHostTicksPerSecond = 0.0; // set once in Initialize, immutable after
+static _Atomic uint32_t gMicIOCount         = 0;
+static _Atomic uint32_t gEngineIOCount      = 0;
 
-static nn_clock gClockMic;
-static nn_clock gClockEngine;
+// Single atomic word: anchor is published on 0->1 StartIO and doubles as the monotonic seed.
+static _Atomic uint64_t gAnchorHostTime     = 1;
 
-static float    gRingStorage[kRingFrames * 2]; // interleaved stereo
-static nn_ring  gRing;
-static bool     gRingInit = false;
+static float            gRingStorage[kRingFrames * 2]; // interleaved stereo (fallback loopback)
+static nn_ring          gRing;
 
-// 0 = loopback (A1 default), 1 = xpc (A2). Read on the IO thread → atomic.
-static _Atomic uint32_t gSourceMode = 0;
+// Single atomic descriptor bundles the SHM mapping, epoch, owner PID, and per-mapping stale flag.
+typedef struct {
+    const nn_shm_ring *ring;
+    uint64_t epoch;
+    pid_t owner;
+    _Atomic bool stale;
+} shm_slot_t;
+
+static _Atomic(shm_slot_t *) gShmSlot          = NULL;
+static _Atomic uint32_t      gShmReaders       = 0;
+static uint64_t              gNextShmEpoch     = 1;
+static uint64_t              gShmConsumerEpoch = 0;
+static nn_shm_consumer       gShmConsumer;
+
+extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#define NN_CS_OPS_STATUS   0u
+#define NN_CS_OPS_IDENTITY 11u
+#define NN_CS_OPS_TEAMID   14u
+#define NN_CS_VALID        0x00000001u
+#define NN_CS_ADHOC        0x00000002u
+
+typedef struct {
+    uint32_t type;
+    uint32_t length;
+    char data[256];
+} nn_cs_blob;
+
+// Authenticate caller via kernel csops (allowed by coreaudiod.sb without disk reads).
+static bool is_authorized_stillmic_client(pid_t pid) {
+    if (pid <= 0) return false;
+    uint32_t status = 0;
+    if (csops(pid, NN_CS_OPS_STATUS, &status, sizeof(status)) != 0) return false;
+    if ((status & NN_CS_VALID) == 0) return false;
+
+    nn_cs_blob id_blob;
+    memset(&id_blob, 0, sizeof(id_blob));
+    if (csops(pid, NN_CS_OPS_IDENTITY, &id_blob, sizeof(id_blob)) != 0) return false;
+    id_blob.data[sizeof(id_blob.data) - 1] = '\0';
+    if (strcmp(id_blob.data, kApp_BundleID) != 0) return false;
+
+#ifdef STILLMIC_RELEASE_SIGNING
+    if ((status & NN_CS_ADHOC) != 0) return false;
+    nn_cs_blob team_blob;
+    memset(&team_blob, 0, sizeof(team_blob));
+    if (csops(pid, NN_CS_OPS_TEAMID, &team_blob, sizeof(team_blob)) != 0) return false;
+    team_blob.data[sizeof(team_blob.data) - 1] = '\0';
+    if (strcmp(team_blob.data, kApp_TeamID) != 0) return false;
+#endif
+    return true;
+}
+
+static bool is_valid_shm_name(const char *name) {
+    if (strncmp(name, "/sm_", 4) != 0) return false;
+    size_t len = strlen(name);
+    if (len < 8 || len > 31) return false;
+    for (size_t i = 4; i < len; i++) {
+        char c = name[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Replaces or detaches the SHM descriptor safely without racing DoIOOperation(ReadInput).
+static void swap_shm_slot(shm_slot_t *next) {
+    shm_slot_t *old = atomic_exchange_explicit(&gShmSlot, next, memory_order_seq_cst);
+    if (old != NULL) {
+        while (atomic_load_explicit(&gShmReaders, memory_order_seq_cst) != 0) {
+            usleep(50);
+        }
+        munmap((void *)old->ring, sizeof(nn_shm_ring));
+        free(old);
+    }
+}
+
+static OSStatus set_shm_name(pid_t clientPid, CFStringRef cfName) {
+    if (!is_authorized_stillmic_client(clientPid)) {
+        return kAudioHardwareIllegalOperationError;
+    }
+
+    char name[64];
+    if (!CFStringGetCString(cfName, name, sizeof(name), kCFStringEncodingUTF8)) {
+        return kAudioHardwareIllegalOperationError;
+    }
+
+    pthread_mutex_lock(&gStateMutex);
+    shm_slot_t *cur = atomic_load_explicit(&gShmSlot, memory_order_acquire);
+    if (name[0] == '\0') {
+        if (cur != NULL && cur->owner == clientPid) {
+            swap_shm_slot(NULL);
+        }
+        pthread_mutex_unlock(&gStateMutex);
+        return noErr;
+    }
+
+    if (!is_valid_shm_name(name)) {
+        pthread_mutex_unlock(&gStateMutex);
+        return kAudioHardwareIllegalOperationError;
+    }
+
+    int fd = shm_open(name, O_RDONLY, 0);
+    if (fd < 0) {
+        pthread_mutex_unlock(&gStateMutex);
+        return kAudioHardwareIllegalOperationError;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(nn_shm_ring)) {
+        close(fd);
+        pthread_mutex_unlock(&gStateMutex);
+        return kAudioHardwareIllegalOperationError;
+    }
+    void *mapped = mmap(NULL, sizeof(nn_shm_ring), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        pthread_mutex_unlock(&gStateMutex);
+        return kAudioHardwareIllegalOperationError;
+    }
+
+    const nn_shm_ring *ring = (const nn_shm_ring *)mapped;
+    if (ring->magic != NN_SHM_MAGIC || ring->version != NN_SHM_VERSION || ring->capacity_frames != NN_SHM_RING_FRAMES) {
+        munmap(mapped, sizeof(nn_shm_ring));
+        pthread_mutex_unlock(&gStateMutex);
+        return kAudioHardwareIllegalOperationError;
+    }
+
+    shm_slot_t *slot = calloc(1, sizeof(*slot));
+    if (!slot) {
+        munmap(mapped, sizeof(nn_shm_ring));
+        pthread_mutex_unlock(&gStateMutex);
+        return kAudioHardwareIllegalOperationError;
+    }
+    slot->ring = ring;
+    slot->epoch = gNextShmEpoch++;
+    slot->owner = clientPid;
+    atomic_init(&slot->stale, false);
+
+    swap_shm_slot(slot);
+    pthread_mutex_unlock(&gStateMutex);
+    return noErr;
+}
 
 #pragma mark - Helpers
 
@@ -115,10 +254,6 @@ static UInt32 deviceStreamList(AudioObjectID dev, AudioObjectPropertyScope scope
     if (scope == kAudioObjectPropertyScopeInput) return 0;
     out[0] = kObjectID_Stream_Engine_Output;
     return 1;
-}
-
-static void NotifyChanged(AudioObjectID obj, const AudioObjectPropertyAddress *addr) {
-    if (gHost && gHost->PropertiesChanged) gHost->PropertiesChanged(gHost, obj, 1, addr);
 }
 
 #pragma mark - COM plumbing (forward decls)
@@ -209,6 +344,13 @@ static ULONG Stillmic_Release(void *inDriver) { (void)inDriver; return 1; }
 static OSStatus Stillmic_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugInHostRef inHost) {
     if (inDriver != gDriverRef) return kAudioHardwareBadObjectError;
     gHost = inHost;
+    pthread_mutex_lock(&gStateMutex);
+    gHostTicksPerSecond = host_ticks_per_second();
+    nn_ring_init(&gRing, gRingStorage, kRingFrames, kChannels);
+    nn_ring_clear(&gRing);
+    uint64_t now = mach_absolute_time();
+    atomic_store_explicit(&gAnchorHostTime, now ? now : 1u, memory_order_release);
+    pthread_mutex_unlock(&gStateMutex);
     return noErr;
 }
 
@@ -288,9 +430,14 @@ static OSStatus Stillmic_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver
             case kAudioObjectPropertyControlList:                   *outDataSize = 0; return noErr;
             case kAudioDevicePropertyAvailableNominalSampleRates:  *outDataSize = sizeof(AudioValueRange); return noErr;
             case kAudioDevicePropertyPreferredChannelsForStereo:   *outDataSize = 2 * sizeof(UInt32); return noErr;
+            case kAudioObjectPropertyCustomPropertyInfoList:
+                *outDataSize = isMicDevice(inObjectID) ? sizeof(AudioServerPlugInCustomPropertyInfo) : 0;
+                return noErr;
             default:
-                // sourceMode is advertised by the visible mic only (see GetPropertyData).
-                if (sel == kSourceModeSelector && isMicDevice(inObjectID)) { *outDataSize = sizeof(UInt32); return noErr; }
+                if (sel == NN_SHM_PROP_SHMN && isMicDevice(inObjectID)) {
+                    *outDataSize = sizeof(CFStringRef);
+                    return noErr;
+                }
                 return kAudioHardwareUnknownPropertyError;
         }
     }
@@ -388,16 +535,15 @@ static OSStatus Stillmic_GetPropertyData(AudioServerPlugInDriverRef inDriver, Au
             case kAudioDevicePropertyClockDomain: PUT_SCALAR(UInt32, 0);
             case kAudioDevicePropertyDeviceIsAlive: PUT_SCALAR(UInt32, 1);
             case kAudioDevicePropertyDeviceIsRunning: {
-                if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-                pthread_mutex_lock(&gStateMutex);
-                UInt32 running = (mic ? gMicRunning : gEngineRunning) ? 1 : 0;
-                pthread_mutex_unlock(&gStateMutex);
-                *(UInt32 *)outData = running; *outDataSize = sizeof(UInt32); return noErr;
+                UInt32 count = atomic_load_explicit(mic ? &gMicIOCount : &gEngineIOCount, memory_order_acquire);
+                PUT_SCALAR(UInt32, count > 0 ? 1 : 0);
             }
-            // The hidden engine must NEVER be auto-selected as a default device — only the
-            // visible mic is input-eligible. (output scope for the engine returns 0.)
-            case kAudioDevicePropertyDeviceCanBeDefaultDevice:       PUT_SCALAR(UInt32, (UInt32)(mic ? 1 : 0));
-            case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: PUT_SCALAR(UInt32, (UInt32)(mic ? 1 : 0));
+            // The hidden engine must NEVER be auto-selected as a default device, and the
+            // visible mic is input-only (never a default output or system-output device).
+            case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+                PUT_SCALAR(UInt32, (UInt32)((mic && scope == kAudioObjectPropertyScopeInput) ? 1 : 0));
+            case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
+                PUT_SCALAR(UInt32, 0);
             case kAudioDevicePropertyLatency:       PUT_SCALAR(UInt32, 0);
             case kAudioDevicePropertySafetyOffset:  PUT_SCALAR(UInt32, 0);
             case kAudioDevicePropertyIsHidden:      PUT_SCALAR(UInt32, (UInt32)(mic ? 0 : 1));
@@ -432,11 +578,22 @@ static OSStatus Stillmic_GetPropertyData(AudioServerPlugInDriverRef inDriver, Au
                 *outDataSize = 2 * sizeof(UInt32);
                 return noErr;
             }
+            case kAudioObjectPropertyCustomPropertyInfoList: {
+                if (!mic) { *outDataSize = 0; return noErr; }
+                AudioServerPlugInCustomPropertyInfo info = {
+                    NN_SHM_PROP_SHMN,
+                    kAudioServerPlugInCustomPropertyDataTypeCFString,
+                    kAudioServerPlugInCustomPropertyDataTypeNone
+                };
+                CLAMP_ARRAY(AudioServerPlugInCustomPropertyInfo, 1);
+                if (_n >= 1) ((AudioServerPlugInCustomPropertyInfo *)outData)[0] = info;
+                *outDataSize = _n * sizeof(AudioServerPlugInCustomPropertyInfo);
+                return noErr;
+            }
             default:
-                // sourceMode lives on the VISIBLE mic only (it owns the loopback-vs-xpc switch);
-                // the hidden engine does not advertise it.
-                if (sel == kSourceModeSelector && mic) {
-                    PUT_SCALAR(UInt32, atomic_load(&gSourceMode));
+                if (sel == NN_SHM_PROP_SHMN && mic) {
+                    const bool attached = atomic_load_explicit(&gShmSlot, memory_order_acquire) != NULL;
+                    PUT_CFSTRING(attached ? CFSTR("1") : CFSTR(""));
                 }
                 return kAudioHardwareUnknownPropertyError;
         }
@@ -498,29 +655,24 @@ static OSStatus Stillmic_IsPropertySettable(AudioServerPlugInDriverRef inDriver,
     switch (inAddress->mSelector) {
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat:
-        case kAudioStreamPropertyIsActive:
         case kAudioDevicePropertyNominalSampleRate:
             *outIsSettable = true; break;
         default:
-            *outIsSettable = (inAddress->mSelector == kSourceModeSelector);
+            *outIsSettable = (inAddress->mSelector == NN_SHM_PROP_SHMN && isMicDevice(inObjectID));
             break;
     }
     return noErr;
 }
 
 static OSStatus Stillmic_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress *inAddress, UInt32 inQualifierDataSize, const void *inQualifierData, UInt32 inDataSize, const void *inData) {
-    (void)inDriver; (void)inClientProcessID; (void)inQualifierDataSize; (void)inQualifierData;
+    (void)inDriver; (void)inQualifierDataSize; (void)inQualifierData;
     if (inAddress == NULL || inData == NULL) return kAudioHardwareIllegalOperationError;
 
-    // sourceMode toggle — visible mic only (A2 sets this from the app; A1 leaves it at 0).
-    if (isMicDevice(inObjectID) && inAddress->mSelector == kSourceModeSelector) {
-        if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
-        UInt32 mode = *(const UInt32 *)inData;
-        if (mode > 1) return kAudioHardwareIllegalOperationError; // only 0=loopback, 1=xpc are defined
-        atomic_store(&gSourceMode, mode);
-        AudioObjectPropertyAddress a = { kSourceModeSelector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-        NotifyChanged(inObjectID, &a);
-        return noErr;
+    if (isMicDevice(inObjectID) && inAddress->mSelector == NN_SHM_PROP_SHMN) {
+        if (inDataSize < sizeof(CFStringRef)) return kAudioHardwareBadPropertySizeError;
+        CFStringRef name = *(const CFStringRef *)inData;
+        if (name == NULL) return kAudioHardwareIllegalOperationError;
+        return set_shm_name(inClientProcessID, name);
     }
 
     // Single fixed format / sample rate — accept the canonical value, reject anything else
@@ -546,9 +698,6 @@ static OSStatus Stillmic_SetPropertyData(AudioServerPlugInDriverRef inDriver, Au
                   (f->mBytesPerPacket   == want.mBytesPerPacket);
         return ok ? noErr : kAudioHardwareIllegalOperationError;
     }
-    if (isStream(inObjectID) && inAddress->mSelector == kAudioStreamPropertyIsActive) {
-        return noErr; // always active; accept the no-op
-    }
 
     return kAudioHardwareUnknownPropertyError;
 }
@@ -560,16 +709,21 @@ static OSStatus Stillmic_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjec
     if (!isDevice(inDeviceObjectID)) return kAudioHardwareBadObjectError;
 
     pthread_mutex_lock(&gStateMutex);
-    if (gIOCount == 0) {
-        gAnchorHostTime = mach_absolute_time();
-        double tps = host_ticks_per_second();
-        if (!gRingInit) { nn_ring_init(&gRing, gRingStorage, kRingFrames, kChannels); gRingInit = true; }
-        nn_ring_clear(&gRing);
-        nn_clock_init(&gClockMic,    gAnchorHostTime, tps, kSampleRate, kZeroTimeStampPeriod);
-        nn_clock_init(&gClockEngine, gAnchorHostTime, tps, kSampleRate, kZeroTimeStampPeriod);
+    const uint32_t micCount = atomic_load_explicit(&gMicIOCount, memory_order_relaxed);
+    const uint32_t engCount = atomic_load_explicit(&gEngineIOCount, memory_order_relaxed);
+    if (micCount + engCount == 0) {
+        if (gRing.storage == NULL) nn_ring_init(&gRing, gRingStorage, kRingFrames, kChannels);
+        nn_ring_reset(&gRing);
+        uint64_t now = mach_absolute_time();
+        uint64_t prev = atomic_load_explicit(&gAnchorHostTime, memory_order_relaxed);
+        if (now <= prev) now = prev + 1u;
+        atomic_store_explicit(&gAnchorHostTime, now, memory_order_release);
     }
-    gIOCount++;
-    if (isMicDevice(inDeviceObjectID)) gMicRunning = true; else gEngineRunning = true;
+    if (isMicDevice(inDeviceObjectID)) {
+        atomic_store_explicit(&gMicIOCount, micCount + 1, memory_order_release);
+    } else {
+        atomic_store_explicit(&gEngineIOCount, engCount + 1, memory_order_release);
+    }
     pthread_mutex_unlock(&gStateMutex);
     return noErr;
 }
@@ -579,26 +733,29 @@ static OSStatus Stillmic_StopIO(AudioServerPlugInDriverRef inDriver, AudioObject
     if (!isDevice(inDeviceObjectID)) return kAudioHardwareBadObjectError;
 
     pthread_mutex_lock(&gStateMutex);
-    if (gIOCount > 0) gIOCount--;
-    if (isMicDevice(inDeviceObjectID)) gMicRunning = false; else gEngineRunning = false;
-    if (gIOCount == 0) gAnchorHostTime = 0;
+    if (isMicDevice(inDeviceObjectID)) {
+        uint32_t c = atomic_load_explicit(&gMicIOCount, memory_order_relaxed);
+        if (c > 0) atomic_store_explicit(&gMicIOCount, c - 1, memory_order_release);
+    } else {
+        uint32_t c = atomic_load_explicit(&gEngineIOCount, memory_order_relaxed);
+        if (c > 0) atomic_store_explicit(&gEngineIOCount, c - 1, memory_order_release);
+    }
     pthread_mutex_unlock(&gStateMutex);
     return noErr;
 }
 
+// Wait-free on the real-time HAL thread: reads the single atomic anchor word (also used as seed).
 static OSStatus Stillmic_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID, Float64 *outSampleTime, UInt64 *outHostTime, UInt64 *outSeed) {
     (void)inDriver; (void)inClientID;
     if (!isDevice(inDeviceObjectID) || outSampleTime == NULL || outHostTime == NULL || outSeed == NULL) return kAudioHardwareIllegalOperationError;
 
+    const uint64_t anchor = atomic_load_explicit(&gAnchorHostTime, memory_order_acquire);
     uint64_t st = 0, ht = 0;
-    pthread_mutex_lock(&gStateMutex);
-    nn_clock *c = isMicDevice(inDeviceObjectID) ? &gClockMic : &gClockEngine;
-    nn_clock_get_zero_timestamp(c, mach_absolute_time(), &st, &ht);
-    pthread_mutex_unlock(&gStateMutex);
+    nn_clock_compute_at(anchor, gHostTicksPerSecond, kSampleRate, kZeroTimeStampPeriod, mach_absolute_time(), &st, &ht);
 
     *outSampleTime = (Float64)st;
     *outHostTime   = ht;
-    *outSeed       = 1; // topology/format never changes mid-run
+    *outSeed       = anchor;
     return noErr;
 }
 
@@ -618,7 +775,7 @@ static OSStatus Stillmic_BeginIOOperation(AudioServerPlugInDriverRef inDriver, A
     return noErr;
 }
 
-// Real-time path: NO allocation / locks / syscalls. gRing/gSourceMode are lock-free; the shared
+// Real-time path: NO allocation / locks / syscalls. gRing is lock-free; the shared
 // nn_clock keeps the mic read trailing the engine write on a common sample-time axis.
 static OSStatus Stillmic_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, AudioObjectID inStreamObjectID, UInt32 inClientID, UInt32 inOperationID, UInt32 inIOBufferFrameSize, const AudioServerPlugInIOCycleInfo *inIOCycleInfo, void *ioMainBuffer, void *ioSecondaryBuffer) {
     (void)inDriver; (void)inStreamObjectID; (void)inClientID; (void)ioSecondaryBuffer;
@@ -626,20 +783,29 @@ static OSStatus Stillmic_DoIOOperation(AudioServerPlugInDriverRef inDriver, Audi
 
     if (isEngineDevice(inDeviceObjectID) && inOperationID == kAudioServerPlugInIOOperationWriteMix) {
         double sd = inIOCycleInfo->mOutputTime.mSampleTime;
-        if (sd < 0.0) sd = 0.0;
+        if (!(sd >= 0.0)) sd = 0.0;
         nn_ring_write_at(&gRing, (uint64_t)sd, (const float *)ioMainBuffer, inIOBufferFrameSize);
         return noErr;
     }
 
     if (isMicDevice(inDeviceObjectID) && inOperationID == kAudioServerPlugInIOOperationReadInput) {
-        if (atomic_load(&gSourceMode) == 0) {
-            double sd = inIOCycleInfo->mInputTime.mSampleTime;
-            if (sd < 0.0) sd = 0.0;
-            nn_ring_read_at(&gRing, (uint64_t)sd, (float *)ioMainBuffer, inIOBufferFrameSize);
+        atomic_fetch_add_explicit(&gShmReaders, 1, memory_order_seq_cst);
+        shm_slot_t *slot = atomic_load_explicit(&gShmSlot, memory_order_seq_cst);
+        if (slot != NULL) {
+            if (slot->epoch != gShmConsumerEpoch) {
+                gShmConsumerEpoch = slot->epoch;
+                gShmConsumer.last_gen = 0;
+                nn_shm_consumer_reset(&gShmConsumer);
+            }
+            bool stale = false;
+            nn_shm_pull_stereo(&gShmConsumer, slot->ring, (float *)ioMainBuffer, inIOBufferFrameSize, &stale);
+            atomic_store_explicit(&slot->stale, stale, memory_order_relaxed);
         } else {
-            // A2 (xpc) shm path lands in Task 15 — until then serve silence, never stale audio.
-            memset(ioMainBuffer, 0, (size_t)inIOBufferFrameSize * kChannels * sizeof(float));
+            double sd = inIOCycleInfo->mInputTime.mSampleTime;
+            if (!(sd >= 0.0)) sd = 0.0;
+            nn_ring_read_at(&gRing, (uint64_t)sd, (float *)ioMainBuffer, inIOBufferFrameSize);
         }
+        atomic_fetch_sub_explicit(&gShmReaders, 1, memory_order_release);
         return noErr;
     }
 

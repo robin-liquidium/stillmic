@@ -1,6 +1,6 @@
 ---
 import Site from '../layouts/Site.astro';
-import release from '../../../release.json';
+import releases from '../data/changelog.json';
 ---
 
 <Site
@@ -10,16 +10,18 @@ import release from '../../../release.json';
   <main id="main" class="rb-prose rb-shell">
     <h1>Changelog</h1>
     <p class="rb-lede">What changed in each version of Stillmic.</p>
-    <section class="rb-release">
-      <div class="rb-release-head">
-        <h2>Version {release.version}</h2>
-        <time datetime={release.date}>{release.date}</time>
-      </div>
-      <ul>
-        {release.changes.map((change) => (
-          <li>{change}</li>
-        ))}
-      </ul>
-    </section>
+    {releases.map((release) => (
+      <section class="rb-release">
+        <div class="rb-release-head">
+          <h2>Version {release.version}</h2>
+          <time datetime={release.date}>{release.date}</time>
+        </div>
+        <ul>
+          {release.changes.map((change) => (
+            <li>{change}</li>
+          ))}
+        </ul>
+      </section>
+    ))}
   </main>
 </Site>

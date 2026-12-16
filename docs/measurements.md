@@ -20,10 +20,10 @@ M4 Pro on battery. 60 s test clip: text-to-speech with synthetic fan, hum and cl
 | Offline engine CPU | about 14% | 1.12% |
 | Noise left in pauses | -50.7 dBFS | -63.2 dBFS |
 | SI-SDR vs clean speech | 9.26 dB | 16.38 dB |
-| Live CPU, app reading NoNoise Mic, quiet room | 38-45% | 2.8% |
+| Live CPU, app reading Stillmic Mic, quiet room | 38-45% | 2.8% |
 | Live footprint, same | 61 MB | 14.3 MB |
 | App idle, no mic reader | not measured | 0.0% CPU, 14 MB |
-| Latency, mic to NoNoise Mic | not measured | 80 ms (30 ms of it is the model) |
+| Latency, mic to Stillmic Mic | not measured | 80 ms (30 ms of it is the model) |
 
 The engine's output matches the reference `deep_filter` 0.5.6 / tract to within 1 16-bit step on the test clip (-101.6 dB difference). The reference itself uses 3.9% CPU and about 42 MB.
 
@@ -45,17 +45,16 @@ Picked by ear from level-matched clips of a real recording.
 
 The model's estimate never goes below -15 dB, so Standard runs the decoders on every frame. Offline quiet-room CPU is 1.33% versus 0.55%. A -14 dB cutoff recovers that, but wobble rises to 1.62 dB, so it was rejected.
 
-Live during a real call in Standard: NoNoise 6.5-7.8% CPU and 14.5 MB, `coreaudiod` 7.8-9.1%.
+Live during a real call in Standard: Stillmic 6.5-7.8% CPU and 14.5 MB, `coreaudiod` 7.8-9.1%.
 
 ## Not yet tested
 
 - Aggressive mode and mode switching live. Feedback from people on a real call.
 - Bluetooth and USB mics, sample-rate conversion, device switching and `coreaudiod` restarts at runtime.
+- Direct driver SHM transport (driver v2) and multi-channel input picker live on a real call.
 - Real room noise and listening.
 - Energy use (`powermetrics` needs sudo).
-- Whether BLAS stays allocation-free inside the audio callback. Threading is forced single and the path is warmed up off-thread, but this is not proven.
-
-The signed release has not carried live audio yet. Its driver, device names and install-from-menu flow are new and need a live test: that a hardened-runtime, Developer ID signed driver loads in `coreaudiod`, and that `do shell script ... with administrator privileges` works from the hardened app with no Apple Events entitlement.
+- Whether Accelerate BLAS stays allocation-free inside the audio callback. Threading is now enforced per-thread via `BLASGetThreading()`/`BLASSetThreading()` and paths are warmed up off-thread before `AudioDeviceStart`.
 
 ## Independent review
 
@@ -65,7 +64,7 @@ GPT-6.1 Sol reviewed the code statically. All six findings were addressed: input
 
 - Minimum macOS is 15, for `BLASSetThreading`.
 - Compiled for any Apple Silicon Mac (`-mcpu=apple-m1`), arm64 only. That measured the same as `-mcpu=apple-m4`.
-- Only the first two input channels are mixed, so an interface whose mic is on a later channel would need a channel picker.
+- Multi-channel interfaces default to mixing channels 1 and 2, with a per-device Input Channel picker in the menu when a mic has more than one channel.
 
 ## Signed build
 

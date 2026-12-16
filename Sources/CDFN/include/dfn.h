@@ -21,6 +21,12 @@ void dfn_destroy(dfn_t *d);
 /// Clears audio history and model memory. Call before processing a new stream.
 void dfn_reset(dfn_t *d);
 
+/// Faults mapped weights and Accelerate paths into memory off the real-time thread.
+void dfn_warm_up(dfn_t *d);
+
+/// Hints to the OS that clean mapped weight pages can be reclaimed while idle.
+void dfn_release_pages(dfn_t *d);
+
 /// Real-time safe: no allocation, locks or syscalls. `in` and `out` may be the same buffer.
 void dfn_process(dfn_t *d, const float *in, float *out);
 
