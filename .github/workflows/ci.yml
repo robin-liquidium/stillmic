@@ -1,6 +1,9 @@
 name: Checks
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -11,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: swift test
+      - run: swift test -c release
       - run: Driver/tests/run-tests.sh
       - run: python3 -m unittest discover -s script/tests -p 'test_*.py'
       - run: python3 script/prepare_release.py && git diff --exit-code

@@ -42,11 +42,14 @@ def build_driver(resources: Path, identity: str) -> Path:
     binary = driver / "Contents" / "MacOS" / "Stillmic"
     binary.parent.mkdir(parents=True)
     shutil.copy2(source / "Info.plist", driver / "Contents" / "Info.plist")
+    flags = ["-DSTILLMIC_RELEASE_SIGNING"] if identity != "-" else []
     run(
-        "clang", "-bundle", "-std=c11", "-O2", "-arch", "arm64", f"-mmacosx-version-min={MINIMUM_MACOS}",
-        "-framework", "CoreAudio", "-framework", "CoreFoundation", "-framework", "AudioToolbox",
+        "clang", "-bundle", "-std=c11", "-Wall", "-Wextra", "-O2", "-arch", "arm64", f"-mmacosx-version-min={MINIMUM_MACOS}",
+        *flags, "-I", ROOT / "Sources" / "CDFN" / "include",
+        "-framework", "CoreAudio", "-framework", "CoreFoundation",
         source / "Stillmic.c", source / "nn_ring.c", source / "nn_clock.c", "-o", binary,
     )
+    run("strip", "-x", binary)
     # Sign last: any later edit invalidates the signature and coreaudiod silently refuses to load it.
     run("codesign", "--force", *signing_options(identity), "--sign", identity, driver)
     run("codesign", "--verify", "--strict", driver)
@@ -57,6 +60,8 @@ def package() -> Path:
     metadata = json.loads((ROOT / "release.json").read_text())
     identity = os.environ.get("SIGNING_IDENTITY", "-")
     build = ["swift", "build", "-c", "release", "--arch", "arm64"]
+    if identity != "-":
+        build += ["-Xswiftc", "-DSTILLMIC_RELEASE_SIGNING"]
     run(*build)
     binary_dir = Path(run(*build, "--show-bin-path", capture=True).strip())
 

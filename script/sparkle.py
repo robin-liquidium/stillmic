@@ -37,7 +37,7 @@ def embed_and_sign(app: Path, identity: str) -> None:
     source = ARTIFACT / "Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
     framework = app / "Contents/Frameworks/Sparkle.framework"
     framework.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["ditto", str(source), str(framework)], check=True)
+    subprocess.run(["ditto", "--arch", "arm64", str(source), str(framework)], check=True)
     options = ["--timestamp", "--options", "runtime"] if identity != "-" else ["--timestamp=none"]
     # Sign inside out, retaining Sparkle's helper-specific sandbox entitlements.
     for relative in [

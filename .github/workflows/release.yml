@@ -33,7 +33,7 @@ jobs:
         run: |
           tag="${REQUESTED:-$PUSH_TAG}"
           if [ -z "$tag" ]; then
-            tag="$(gh api repos/robin-liquidium/stillmic/releases --jq '[.[] | select(.draft)] | first | .tag_name // empty')"
+            tag="$(gh api --paginate --slurp 'repos/robin-liquidium/stillmic/releases?per_page=100' | jq -r '[.[][] | select(.draft)] | first | .tag_name // empty')"
           fi
           if [[ -n "$tag" && ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then exit 2; fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

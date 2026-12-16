@@ -5,9 +5,13 @@
 #include "dfn.h"
 
 #include <Accelerate/Accelerate.h>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <fcntl.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,12 +74,16 @@ struct dfn {
     int erb_w[ERB];
     float mean_st[ERB], unit_st[NDF];
 
-    // History
+    // History (circularly indexed to avoid per-hop memmoves)
     float spec[ORDER][2 * BINS];      // newest at spec_i
     int spec_i;
-    float erb_hist[3][ERB];           // oldest first
+    float erb_hist[3][ERB];           // newest at hist_i
     float re_hist[3][NDF], im_hist[3][NDF];
-    float c0_hist[5][CH * NDF];       // oldest first; advanced only when the DF decoder runs
+    int hist_i;
+    float c0_hist[5][CH * NDF];       // newest at c0_i; advanced only when the DF decoder runs
+    int c0_i;
+    bool has_audio;
+    int silence_hops;
 
     // Current frame outputs
     float e0[CH * ERB], e1o[CH * 16], e2o[CH * 8], e3o[CH * 8], c0[CH * NDF], c1o[CH * 48];
@@ -118,6 +126,41 @@ static void relu_v(float *x, int n) {
 }
 
 static void linear_groups(float *restrict y, const float *restrict x, const float *restrict w, int g, int in, int out) {
+#if defined(__ARM_NEON)
+    if ((out & 3) == 0) {
+        for (int k = 0; k < g; k++) {
+            const float *xg = x + k * in;
+            const float *wg = w + k * in * out;
+            float *yg = y + k * out;
+            int h = 0;
+            for (; h + 16 <= out; h += 16) {
+                float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f);
+                float32x4_t a2 = vdupq_n_f32(0.f), a3 = vdupq_n_f32(0.f);
+                const float *wr = wg + h;
+                for (int i = 0; i < in; i++, wr += out) {
+                    const float v = xg[i];
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(wr), v);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(wr + 4), v);
+                    a2 = vfmaq_n_f32(a2, vld1q_f32(wr + 8), v);
+                    a3 = vfmaq_n_f32(a3, vld1q_f32(wr + 12), v);
+                }
+                vst1q_f32(yg + h, a0);
+                vst1q_f32(yg + h + 4, a1);
+                vst1q_f32(yg + h + 8, a2);
+                vst1q_f32(yg + h + 12, a3);
+            }
+            for (; h < out; h += 4) {
+                float32x4_t a0 = vdupq_n_f32(0.f);
+                const float *wr = wg + h;
+                for (int i = 0; i < in; i++, wr += out) {
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(wr), xg[i]);
+                }
+                vst1q_f32(yg + h, a0);
+            }
+        }
+        return;
+    }
+#endif
     for (int k = 0; k < g; k++) {
         const float *xg = x + k * in;
         float *yg = y + k * out;
@@ -152,9 +195,12 @@ static void conv1x1(float *restrict y, const float *restrict x, const float *res
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, cout, F, cin, 1.f, w, cin, x, F, 0.f, y, F);
     for (int c = 0; c < cout; c++) {
         float *yc = y + c * F;
-        for (int f = 0; f < F; f++) yc[f] += b[c];
+        const float bc = b[c];
+        for (int f = 0; f < F; f++) {
+            const float v = yc[f] + bc;
+            yc[f] = v > 0.f ? v : 0.f;
+        }
     }
-    relu_v(y, cout * F);
 }
 
 // Depthwise 1x3 convolution, padding 1 in frequency.
@@ -188,21 +234,27 @@ static void dwt13(float *restrict y, const float *restrict x, const float *restr
     }
 }
 
-// 3x3 kernel over three frames of one input channel: one output channel per weight row.
-static void conv33(float *restrict y, float hist[3][NDF], const float *restrict w, const float *b, int F, int cfirst, int cn) {
+// 3x3 kernel over three frames (oldest -> newest) of one input channel: one output channel per weight row.
+static void conv33(float *restrict y, const float *restrict h0, const float *restrict h1, const float *restrict h2,
+                   const float *restrict w, const float *b, int F, int cfirst, int cn) {
     for (int c = cfirst; c < cfirst + cn; c++) {
         const float *wc = w + c * 9;
         float *yc = y + c * F;
-        for (int f = 0; f < F; f++) {
-            float s = b ? b[c] : 0.f;
-            for (int t = 0; t < 3; t++) {
-                const float *xt = hist[t];
-                s += wc[t * 3 + 1] * xt[f];
-                if (f > 0) s += wc[t * 3] * xt[f - 1];
-                if (f + 1 < F) s += wc[t * 3 + 2] * xt[f + 1];
-            }
-            yc[f] = s;
+        const float bc = b ? b[c] : 0.f;
+        const float w00 = wc[0], w01 = wc[1], w02 = wc[2];
+        const float w10 = wc[3], w11 = wc[4], w12 = wc[5];
+        const float w20 = wc[6], w21 = wc[7], w22 = wc[8];
+        yc[0] = bc + w01 * h0[0] + w02 * h0[1]
+                   + w11 * h1[0] + w12 * h1[1]
+                   + w21 * h2[0] + w22 * h2[1];
+        for (int f = 1; f < F - 1; f++) {
+            yc[f] = bc + w00 * h0[f - 1] + w01 * h0[f] + w02 * h0[f + 1]
+                       + w10 * h1[f - 1] + w11 * h1[f] + w12 * h1[f + 1]
+                       + w20 * h2[f - 1] + w21 * h2[f] + w22 * h2[f + 1];
         }
+        yc[F - 1] = bc + w00 * h0[F - 2] + w01 * h0[F - 1]
+                       + w10 * h1[F - 2] + w11 * h1[F - 1]
+                       + w20 * h2[F - 2] + w21 * h2[F - 1];
     }
 }
 
@@ -212,27 +264,26 @@ static void block(dfn_t *d, float *restrict y, const float *restrict x, const bl
 }
 
 static float encoder(dfn_t *d, const float *erb, const float *cplx) {
-    // Shift histories (pad of 2 frames on the left, zeros at stream start).
-    memmove(d->erb_hist[0], d->erb_hist[1], sizeof(d->erb_hist[0]) * 2);
-    memcpy(d->erb_hist[2], erb, sizeof(d->erb_hist[0]));
-    memmove(d->re_hist[0], d->re_hist[1], sizeof(d->re_hist[0]) * 2);
-    memmove(d->im_hist[0], d->im_hist[1], sizeof(d->im_hist[0]) * 2);
+    // Advance circular 3-frame history (pad of 2 frames on the left, zeros at stream start).
+    d->hist_i = (d->hist_i + 1) % 3;
+    const int i2 = d->hist_i;
+    const int i0 = (i2 + 1) % 3;
+    const int i1 = (i2 + 2) % 3;
+    memcpy(d->erb_hist[i2], erb, sizeof(d->erb_hist[0]));
     for (int f = 0; f < NDF; f++) {
-        d->re_hist[2][f] = cplx[2 * f];
-        d->im_hist[2][f] = cplx[2 * f + 1];
+        d->re_hist[i2][f] = cplx[2 * f];
+        d->im_hist[i2][f] = cplx[2 * f + 1];
     }
 
-    float eh[3][NDF];
-    for (int t = 0; t < 3; t++) memcpy(eh[t], d->erb_hist[t], sizeof(d->erb_hist[0]));
-    conv33(d->e0, eh, d->e0_w, d->e0_b, ERB, 0, CH);
+    conv33(d->e0, d->erb_hist[i0], d->erb_hist[i1], d->erb_hist[i2], d->e0_w, d->e0_b, ERB, 0, CH);
     relu_v(d->e0, CH * ERB);
     block(d, d->e1o, d->e0, &d->e1, 2, ERB, 16);
     block(d, d->e2o, d->e1o, &d->e2, 2, 16, 8);
     block(d, d->e3o, d->e2o, &d->e3, 1, 8, 8);
 
     // Grouped: first 32 outputs from the real part, last 32 from the imaginary part.
-    conv33(d->s1, d->re_hist, d->c0_w, NULL, NDF, 0, CH / 2);
-    conv33(d->s1, d->im_hist, d->c0_w, NULL, NDF, CH / 2, CH / 2);
+    conv33(d->s1, d->re_hist[i0], d->re_hist[i1], d->re_hist[i2], d->c0_w, NULL, NDF, 0, CH / 2);
+    conv33(d->s1, d->im_hist[i0], d->im_hist[i1], d->im_hist[i2], d->c0_w, NULL, NDF, CH / 2, CH / 2);
     conv1x1(d->c0, d->s1, d->c0p_w, d->c0p_b, CH, CH, NDF);
     block(d, d->c1o, d->c0, &d->c1, 2, NDF, 48);
 
@@ -259,11 +310,16 @@ static float encoder(dfn_t *d, const float *erb, const float *cplx) {
     return l * 50.f - 15.f;  // lsnr_max 35, lsnr_min -15
 }
 
-static void add_skip(dfn_t *d, float *restrict y, const float *restrict e, const float *w, const float *b, int F) {
-    for (int c = 0; c < CH; c++)
-        for (int f = 0; f < F; f++) d->s1[c * F + f] = w[c] * e[c * F + f] + b[c];
-    relu_v(d->s1, CH * F);
-    for (int i = 0; i < CH * F; i++) y[i] += d->s1[i];
+static void add_skip(float *restrict y, const float *restrict e, const float *restrict w, const float *restrict b, int F) {
+    for (int c = 0; c < CH; c++) {
+        const float wc = w[c], bc = b[c];
+        const float *ec = e + c * F;
+        float *yc = y + c * F;
+        for (int f = 0; f < F; f++) {
+            const float v = wc * ec[f] + bc;
+            yc[f] += v > 0.f ? v : 0.f;
+        }
+    }
 }
 
 static void erb_decoder(dfn_t *d) {
@@ -277,19 +333,19 @@ static void erb_decoder(dfn_t *d) {
     for (int f = 0; f < 8; f++)
         for (int c = 0; c < CH; c++) x[c * 8 + f] = o[f * CH + c];
 
-    add_skip(d, x, d->e3o, d->p3_w, d->p3_b, 8);
+    add_skip(x, d->e3o, d->p3_w, d->p3_b, 8);
     dw13(d->s1, x, d->t3.dw, 1, 8, 8);
     conv1x1(y, d->s1, d->t3.w, d->t3.b, CH, CH, 8);
 
-    add_skip(d, y, d->e2o, d->p2_w, d->p2_b, 8);
+    add_skip(y, d->e2o, d->p2_w, d->p2_b, 8);
     dwt13(d->s1, y, d->t2.dw, 8);
     conv1x1(x, d->s1, d->t2.w, d->t2.b, CH, CH, 16);
 
-    add_skip(d, x, d->e1o, d->p1_w, d->p1_b, 16);
+    add_skip(x, d->e1o, d->p1_w, d->p1_b, 16);
     dwt13(d->s1, x, d->t1.dw, 16);
     conv1x1(y, d->s1, d->t1.w, d->t1.b, CH, CH, ERB);
 
-    add_skip(d, y, d->e0, d->p0_w, d->p0_b, ERB);
+    add_skip(y, d->e0, d->p0_w, d->p0_b, ERB);
     for (int f = 0; f < ERB; f++) {
         float s = d->out_b[0];
         for (int c = 0; c < CH; c++) {
@@ -311,10 +367,39 @@ static void df_decoder(dfn_t *d) {
     linear_groups(sk, d->emb, d->df_skip, 16, 32, 16);
     for (int i = 0; i < GH; i++) h[i] = in[i] + sk[i];
 
-    memmove(d->c0_hist[0], d->c0_hist[1], sizeof(d->c0_hist[0]) * 4);
-    memcpy(d->c0_hist[4], d->c0, sizeof(d->c0));
+    d->c0_i = (d->c0_i + 1) % 5;
+    memcpy(d->c0_hist[d->c0_i], d->c0, sizeof(d->c0));
+    const float *ch_hist[5];
+    for (int t = 0; t < 5; t++) ch_hist[t] = d->c0_hist[(d->c0_i + 1 + t) % 5];
+
     // Kernel 5x1, two groups of five outputs over 32 input channels each.
     float *cp = d->s1;
+#if defined(__ARM_NEON)
+    for (int c = 0; c < 10; c++) {
+        const int off = c < 5 ? 0 : 32;
+        float *yc = cp + c * NDF;
+        const float *wc = d->df_p_w + c * 32 * 5;
+        for (int f = 0; f < NDF; f += 16) {
+            float32x4_t a0 = vdupq_n_f32(0.f), a1 = vdupq_n_f32(0.f);
+            float32x4_t a2 = vdupq_n_f32(0.f), a3 = vdupq_n_f32(0.f);
+            for (int t = 0; t < 5; t++) {
+                const float *ht = ch_hist[t] + off * NDF + f;
+                const float *wt = wc + t;
+                for (int i = 0; i < 32; i++, ht += NDF, wt += 5) {
+                    const float v = *wt;
+                    a0 = vfmaq_n_f32(a0, vld1q_f32(ht), v);
+                    a1 = vfmaq_n_f32(a1, vld1q_f32(ht + 4), v);
+                    a2 = vfmaq_n_f32(a2, vld1q_f32(ht + 8), v);
+                    a3 = vfmaq_n_f32(a3, vld1q_f32(ht + 12), v);
+                }
+            }
+            vst1q_f32(yc + f, a0);
+            vst1q_f32(yc + f + 4, a1);
+            vst1q_f32(yc + f + 8, a2);
+            vst1q_f32(yc + f + 12, a3);
+        }
+    }
+#else
     memset(cp, 0, sizeof(float) * 10 * NDF);
     for (int c = 0; c < 10; c++) {
         const int off = c < 5 ? 0 : 32;
@@ -322,10 +407,11 @@ static void df_decoder(dfn_t *d) {
         for (int i = 0; i < 32; i++)
             for (int t = 0; t < 5; t++) {
                 const float v = d->df_p_w[(c * 32 + i) * 5 + t];
-                const float *x = d->c0_hist[t] + (off + i) * NDF;
+                const float *x = ch_hist[t] + (off + i) * NDF;
                 for (int f = 0; f < NDF; f++) yc[f] += v * x[f];
             }
     }
+#endif
     conv1x1(d->cp, cp, d->df_p1_w, d->df_p1_b, 10, 10, NDF);
 
     linear_groups(o, h, d->df_out, 16, 16, 60);
@@ -337,15 +423,12 @@ static void df_decoder(dfn_t *d) {
 static void analysis(dfn_t *d, const float *restrict in, float *restrict spec) {
     // vDSP real DFT takes even samples in one array, odd samples in the other.
     float ev[HOP], od[HOP], re[HOP], im[HOP];
-    for (int i = 0; i < HOP; i++) {
-        const float a = d->a_mem[i] * d->window[i], b = in[i] * d->window[HOP + i];
-        if (i % 2 == 0) {
-            ev[i / 2] = a;
-            ev[HOP / 2 + i / 2] = b;
-        } else {
-            od[i / 2] = a;
-            od[HOP / 2 + i / 2] = b;
-        }
+    for (int i = 0; i < HOP / 2; i++) {
+        const int j = 2 * i;
+        ev[i] = d->a_mem[j] * d->window[j];
+        od[i] = d->a_mem[j + 1] * d->window[j + 1];
+        ev[HOP / 2 + i] = in[j] * d->window[HOP + j];
+        od[HOP / 2 + i] = in[j + 1] * d->window[HOP + j + 1];
     }
     memcpy(d->a_mem, in, sizeof(d->a_mem));
     vDSP_DFT_Execute(d->fwd, ev, od, re, im);
@@ -362,7 +445,7 @@ static void analysis(dfn_t *d, const float *restrict in, float *restrict spec) {
 }
 
 static void synthesis(dfn_t *d, const float *restrict spec, float *restrict out) {
-    float re[HOP], im[HOP], ev[HOP], od[HOP], x[FFT];
+    float re[HOP], im[HOP], ev[HOP], od[HOP];
     re[0] = spec[0];
     im[0] = spec[2 * HOP];
     for (int i = 1; i < HOP; i++) {
@@ -370,21 +453,39 @@ static void synthesis(dfn_t *d, const float *restrict spec, float *restrict out)
         im[i] = spec[2 * i + 1];
     }
     vDSP_DFT_Execute(d->inv, re, im, ev, od);
-    for (int i = 0; i < HOP; i++) {
-        x[2 * i] = ev[i];
-        x[2 * i + 1] = od[i];
+    for (int i = 0; i < HOP / 2; i++) {
+        const int j = 2 * i;
+        out[j] = ev[i] * d->window[j] + d->s_mem[j];
+        out[j + 1] = od[i] * d->window[j + 1] + d->s_mem[j + 1];
+        d->s_mem[j] = ev[HOP / 2 + i] * d->window[HOP + j];
+        d->s_mem[j + 1] = od[HOP / 2 + i] * d->window[HOP + j + 1];
     }
-    for (int i = 0; i < FFT; i++) x[i] *= d->window[i];
-    for (int i = 0; i < HOP; i++) out[i] = x[i] + d->s_mem[i];
-    memcpy(d->s_mem, x + HOP, sizeof(d->s_mem));
 }
 
 void dfn_process(dfn_t *d, const float *in, float *out) {
     float e = 0.f;
     for (int i = 0; i < HOP; i++) e += in[i] * in[i];
-    if (e / HOP < 1e-7f) {  // same silence shortcut as libDF: no state changes
+    if (!isfinite(e)) {
         memset(out, 0, sizeof(float) * HOP);
         return;
+    }
+    if (e / HOP < 1e-7f) {
+        if (!d->has_audio) {
+            memset(out, 0, sizeof(float) * HOP);
+            return;
+        }
+        // Flush the 2-frame lookahead and 1-hop overlap tail, then reset so pre-mute speech never replays.
+        if (d->silence_hops >= 3) {
+            dfn_reset(d);
+            memset(out, 0, sizeof(float) * HOP);
+            return;
+        }
+        static const float zeros[HOP] = {0};
+        in = zeros;
+        d->silence_hops++;
+    } else {
+        d->has_audio = true;
+        d->silence_hops = 0;
     }
 
     d->spec_i = (d->spec_i + 1) % ORDER;
@@ -406,7 +507,7 @@ void dfn_process(dfn_t *d, const float *in, float *out) {
     // Complex feature
     for (int f = 0; f < NDF; f++) {
         const float r = spec[2 * f], i = spec[2 * f + 1];
-        d->unit_st[f] = sqrtf(r * r + i * i) * 0.01f + d->unit_st[f] * 0.99f;
+        d->unit_st[f] = fmaxf(sqrtf(r * r + i * i) * 0.01f + d->unit_st[f] * 0.99f, 1e-12f);
         const float q = 1.f / sqrtf(d->unit_st[f]);
         cplx[2 * f] = r * q;
         cplx[2 * f + 1] = i * q;
@@ -450,7 +551,8 @@ void dfn_process(dfn_t *d, const float *in, float *out) {
 }
 
 void dfn_set_mode(dfn_t *d, dfn_mode_t mode) {
-    atomic_store_explicit(&d->mode, (int)mode, memory_order_relaxed);
+    const int clamped = (mode == DFN_AGGRESSIVE) ? DFN_AGGRESSIVE : DFN_STANDARD;
+    atomic_store_explicit(&d->mode, clamped, memory_order_relaxed);
 }
 
 void dfn_reset(dfn_t *d) {
@@ -467,12 +569,24 @@ void dfn_reset(dfn_t *d) {
         memset(d->df_gru[i].h, 0, GH * sizeof(float));
     }
     d->spec_i = 0;
+    d->hist_i = 0;
+    d->c0_i = 0;
+    d->has_audio = false;
+    d->silence_hops = 0;
     for (int i = 0; i < ERB; i++) d->mean_st[i] = -60.f + (float)i * (-30.f / (ERB - 1));
     for (int i = 0; i < NDF; i++) d->unit_st[i] = 0.001f + (float)i * ((0.0001f - 0.001f) / (NDF - 1));
 }
 
-// Faults in the weights and code paths, and initializes Accelerate, before any real-time thread runs.
-static void warm_up(dfn_t *d) {
+// Faults in the weights and code paths, and initializes single-threaded BLAS on the calling thread.
+void dfn_warm_up(dfn_t *d) {
+    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+    if (d->map && d->map_bytes) {
+        madvise((void *)d->map, d->map_bytes, MADV_WILLNEED);
+        volatile uint8_t sink = 0;
+        const uint8_t *bytes = (const uint8_t *)d->map;
+        for (size_t off = 0; off < d->map_bytes; off += 4096) sink ^= bytes[off];
+        (void)sink;
+    }
     uint32_t seed = 1;
     float x[HOP];
     for (int hop = 0; hop < 8; hop++) {
@@ -485,6 +599,12 @@ static void warm_up(dfn_t *d) {
     erb_decoder(d);
     df_decoder(d);
     dfn_reset(d);
+}
+
+void dfn_release_pages(dfn_t *d) {
+    if (d && d->map && d->map_bytes) {
+        madvise((void *)d->map, d->map_bytes, MADV_DONTNEED);
+    }
 }
 
 static void erb_bands(int *bands) {
@@ -610,9 +730,8 @@ dfn_t *dfn_create(const char *path) {
     }
     erb_bands(d->erb_w);
     // Worker threads would block the audio thread on their wake-ups.
-    BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
     dfn_reset(d);
-    warm_up(d);
+    dfn_warm_up(d);
     return d;
 }
 

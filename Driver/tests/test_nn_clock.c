@@ -38,6 +38,12 @@ int main(void) {
     CHECK(st2 == expectedPeriods * 512, "huge host-time jump lands on the exact boundary");
     CHECK(adv == (uint32_t)expectedPeriods, "advance count = periods skipped (computed, not looped)");
 
+    // Zero-initialized clock (pre-StartIO) must not divide by zero.
+    nn_clock uninit = {0};
+    uint64_t ust = 99, uht = 99;
+    CHECK(nn_clock_get_zero_timestamp(&uninit, 12345, &ust, &uht) == 0, "uninitialized clock advances 0");
+    CHECK(ust == 0 && uht == 0, "uninitialized clock outputs zero");
+
     if (failures) { printf("%d failure(s)\n", failures); return 1; }
     printf("nn_clock: all tests passed\n");
     return 0;

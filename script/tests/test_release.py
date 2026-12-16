@@ -9,10 +9,38 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "script"))
 
+import prepare_release
 import release
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_changelog_prepends_new_release_and_enforces_monotonic_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "changelog.json"
+            path.write_text(json.dumps([{"version": "0.1.0", "build": 100, "date": "2026-11-05", "changes": ["First"]}]))
+            with self.assertRaisesRegex(ValueError, "cannot be lower"):
+                prepare_release.sync_changelog(
+                    {"version": "0.1.0", "build": 99, "date": "2026-11-05", "changes": ["Downgraded"]},
+                    changelog_path=path,
+                )
+            with self.assertRaisesRegex(ValueError, "must exceed previous build"):
+                prepare_release.sync_changelog(
+                    {"version": "0.2.0", "build": 100, "date": "2026-12-16", "changes": ["Second"]},
+                    changelog_path=path,
+                )
+            updated = prepare_release.sync_changelog(
+                {"version": "0.2.0", "build": 101, "date": "2026-12-16", "changes": ["Second"]},
+                changelog_path=path,
+            )
+            self.assertEqual([item["version"] for item in updated], ["0.2.0", "0.1.0"])
+            # Updating the same version in place keeps the previous entry intact.
+            updated2 = prepare_release.sync_changelog(
+                {"version": "0.2.0", "build": 102, "date": "2026-12-16", "changes": ["Second edited"]},
+                changelog_path=path,
+            )
+            self.assertEqual([item["version"] for item in updated2], ["0.2.0", "0.1.0"])
+            self.assertEqual(updated2[0]["changes"], ["Second edited"])
+
     def test_changed_archive_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(release, "OUT", Path(directory)), patch.object(
             release, "github"

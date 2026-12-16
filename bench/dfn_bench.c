@@ -13,16 +13,26 @@ static double cpu(void) { struct rusage r; getrusage(RUSAGE_SELF, &r);
 static double fp(void) { rusage_info_current ri; proc_pid_rusage(getpid(), RUSAGE_INFO_CURRENT, (rusage_info_t *)&ri); return ri.ri_phys_footprint / 1048576.0; }
 static int cmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return x < y ? -1 : x > y; }
 int main(int c, char **v) {
+  if (c < 4) { fprintf(stderr, "usage: %s <weights> <in.wav> <out.wav> [--aggressive]\n", v[0]); return 2; }
   double f0 = fp();
   dfn_t *d = dfn_create(v[1]);
   if (!d) { puts("create failed"); return 1; }
   // Compare against the reference with --aggressive: those are libDF's default thresholds.
   if (c > 4 && !strcmp(v[4], "--aggressive")) dfn_set_mode(d, DFN_AGGRESSIVE);
   double f1 = fp();
-  FILE *in = fopen(v[2], "rb"); fseek(in, 0, SEEK_END); long sz = ftell(in); fseek(in, 0, 0);
-  uint8_t hdr[44]; fread(hdr, 1, 44, in); long n = (sz - 44) / 2 / DFN_HOP;
-  FILE *out = fopen(v[3], "wb"); fwrite(hdr, 1, 44, out);
-  int16_t *buf = malloc(n * DFN_HOP * 2); fread(buf, 2, n * DFN_HOP, in);
+  FILE *in = fopen(v[2], "rb");
+  if (!in) { perror("fopen in"); return 1; }
+  fseek(in, 0, SEEK_END); long sz = ftell(in); fseek(in, 0, 0);
+  if (sz < 44 + 2 * DFN_HOP) { fprintf(stderr, "input wav too short\n"); fclose(in); return 1; }
+  uint8_t hdr[44];
+  if (fread(hdr, 1, 44, in) != 44) { fprintf(stderr, "short wav header\n"); fclose(in); return 1; }
+  long n = (sz - 44) / 2 / DFN_HOP;
+  FILE *out = fopen(v[3], "wb");
+  if (!out) { perror("fopen out"); fclose(in); return 1; }
+  fwrite(hdr, 1, 44, out);
+  int16_t *buf = malloc((size_t)n * DFN_HOP * 2);
+  if (!buf || fread(buf, 2, (size_t)n * DFN_HOP, in) != (size_t)n * DFN_HOP) { fprintf(stderr, "read failed\n"); return 1; }
+  fclose(in);
   float x[DFN_HOP], y[DFN_HOP]; double *t = malloc(n * sizeof(double));
   mach_timebase_info_data_t tb; mach_timebase_info(&tb);
   double c0 = cpu();
