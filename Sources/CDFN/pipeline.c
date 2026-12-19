@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/semaphore.h>
+#include <malloc/malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -21,7 +22,8 @@
 enum { RING = 32768, RING_MASK = RING - 1, CHUNK = 1024, MODEL_DELAY_HOPS = 3, XFADE_SAMPLES = 128 };
 
 struct nn_pipeline {
-    dfn_t *dfn;
+    char *weights_path;
+    dfn_t *dfn;                   // allocated lazily on start, destroyed on stop
     AudioObjectID mic, visible, engine;
     AudioDeviceIOProcID mic_proc, engine_proc;
     AudioConverterRef converter;  // only when the mic is not 48 kHz
@@ -32,14 +34,17 @@ struct nn_pipeline {
     bool was_enabled;             // worker thread only
 
     // Raw mono SPSC queue: mic_io (HAL RT thread) -> dedicated pre-warmed worker thread.
-    // Keeps Accelerate/BLAS/AudioConverter completely off CoreAudio's IO thread.
-    float in_ring[RING];
+    // Allocated lazily on start and freed on stop so idle RAM stays near zero.
+    float *in_ring;
     _Atomic uint64_t in_write_pos, in_read_pos;
     pthread_t worker;
     bool worker_started;
     semaphore_t in_sem, ready_sem;
     bool sems_init;
     _Atomic bool worker_stop;
+    _Atomic bool worker_ready_ok;
+    _Atomic bool io_stopping;
+    _Atomic uint32_t io_inflight;
 
     // Worker thread state
     float hop[DFN_HOP];
@@ -49,8 +54,9 @@ struct nn_pipeline {
     const float *conv_in;
     UInt32 conv_in_frames;
 
-    // Fallback SPSC ring (used only when running against an older v1 driver without SHM)
-    float ring[RING];
+    // Fallback SPSC ring (allocated ONLY when running against an older v1 driver without SHM,
+    // or during offline unit tests).
+    float *ring;
     _Atomic uint64_t write_pos, read_pos;
 
     // Engine thread (fallback only)
@@ -61,6 +67,7 @@ struct nn_pipeline {
 };
 
 static void ring_write(nn_pipeline_t *p, const float *x, int n) {
+    if (!p->ring) return;
     const uint64_t w = atomic_load_explicit(&p->write_pos, memory_order_relaxed);
     const uint64_t r = atomic_load_explicit(&p->read_pos, memory_order_acquire);
     if (w - r + (uint64_t)n > RING) return;  // consumer stopped: drop rather than overwrite
@@ -97,11 +104,11 @@ static void push_48k(nn_pipeline_t *p, const float *x, int n) {
 
             const bool on = atomic_load_explicit(&p->enabled, memory_order_relaxed);
             float out[DFN_HOP];
-            if (on) {
+            if (on && p->dfn) {
                 if (!p->was_enabled) dfn_reset(p->dfn);
                 dfn_process(p->dfn, p->hop, out);
                 if (!p->was_enabled) crossfade(out, raw_out, out);
-            } else if (p->was_enabled) {
+            } else if (p->was_enabled && p->dfn) {
                 float clean[DFN_HOP];
                 dfn_process(p->dfn, p->hop, clean);
                 memcpy(out, raw_out, sizeof(out));
@@ -120,6 +127,13 @@ static void push_48k(nn_pipeline_t *p, const float *x, int n) {
 }
 
 void nn_pipeline_feed_48k(nn_pipeline_t *p, const float *mono, int frames) {
+    if (!p->shm && !p->ring) {
+        p->ring = calloc(RING, sizeof(float));
+        if (!p->ring) return;
+    }
+    if (atomic_load_explicit(&p->enabled, memory_order_relaxed) && !p->dfn && p->weights_path) {
+        p->dfn = dfn_create(p->weights_path);
+    }
     push_48k(p, mono, frames);
 }
 
@@ -157,6 +171,10 @@ void nn_pipeline_configure_ring(nn_pipeline_t *p, int burst, int engine_frames) 
 }
 
 int nn_pipeline_pull_stereo(nn_pipeline_t *p, float *y, int frames) {
+    if (!p->ring) {
+        memset(y, 0, (size_t)frames * 2 * sizeof(float));
+        return 0;
+    }
     const uint64_t w = atomic_load_explicit(&p->write_pos, memory_order_acquire);
     uint64_t r = atomic_load_explicit(&p->read_pos, memory_order_relaxed);
     int avail = (int)(w - r);
@@ -266,6 +284,11 @@ static OSStatus mic_io(AudioObjectID dev, const AudioTimeStamp *now, const Audio
     (void)out;
     (void)out_t;
     nn_pipeline_t *p = ctx;
+    atomic_fetch_add_explicit(&p->io_inflight, 1, memory_order_acquire);
+    if (atomic_load_explicit(&p->io_stopping, memory_order_acquire) || !p->in_ring) {
+        atomic_fetch_sub_explicit(&p->io_inflight, 1, memory_order_release);
+        return noErr;
+    }
 
     const int selected_ch = atomic_load_explicit(&p->channel, memory_order_relaxed);
     const float *chan[2] = {NULL, NULL};
@@ -323,7 +346,10 @@ static OSStatus mic_io(AudioObjectID dev, const AudioTimeStamp *now, const Audio
             }
         }
     }
-    if ((nch == 0 && !selected_silent) || frames == 0) return noErr;
+    if ((nch == 0 && !selected_silent) || frames == 0) {
+        atomic_fetch_sub_explicit(&p->io_inflight, 1, memory_order_release);
+        return noErr;
+    }
 
     UInt32 pos = 0;
     float mono[CHUNK];
@@ -347,6 +373,7 @@ static OSStatus mic_io(AudioObjectID dev, const AudioTimeStamp *now, const Audio
         pos += n;
     }
     semaphore_signal(p->in_sem);
+    atomic_fetch_sub_explicit(&p->io_inflight, 1, memory_order_release);
     return noErr;
 }
 
@@ -356,10 +383,19 @@ static void *worker_main(void *ctx) {
     nn_pipeline_t *p = ctx;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
-    // Initialize single-threaded BLAS TLS, fault in model weights, and prime resampler
-    // ON THIS DEDICATED THREAD before AudioDeviceStart ever runs.
+    // Lazily create the engine, initialize single-threaded BLAS TLS, fault in model weights,
+    // and prime the resampler ON THIS DEDICATED THREAD before AudioDeviceStart ever runs.
+    if (!p->dfn) {
+        p->dfn = dfn_create_unwarmed(p->weights_path);
+    }
+    if (!p->dfn) {
+        atomic_store_explicit(&p->worker_ready_ok, false, memory_order_release);
+        semaphore_signal(p->ready_sem);
+        return NULL;
+    }
     dfn_warm_up(p->dfn);
     warm_up_converter(p);
+    atomic_store_explicit(&p->worker_ready_ok, true, memory_order_release);
     semaphore_signal(p->ready_sem);
 
     float raw[CHUNK], conv[CHUNK * 4];
@@ -409,7 +445,13 @@ static OSStatus engine_io(AudioObjectID dev, const AudioTimeStamp *now, const Au
     if (out->mNumberBuffers == 0 || !out->mBuffers[0].mData) return noErr;
     float *y = out->mBuffers[0].mData;  // driver format: interleaved stereo float
     const int frames = (int)(out->mBuffers[0].mDataByteSize / (2 * sizeof(float)));
-    nn_pipeline_pull_stereo(p, y, frames);
+    atomic_fetch_add_explicit(&p->io_inflight, 1, memory_order_acquire);
+    if (atomic_load_explicit(&p->io_stopping, memory_order_acquire)) {
+        memset(y, 0, (size_t)frames * 2 * sizeof(float));
+    } else {
+        nn_pipeline_pull_stereo(p, y, frames);
+    }
+    atomic_fetch_sub_explicit(&p->io_inflight, 1, memory_order_release);
     return noErr;
 }
 
@@ -534,10 +576,11 @@ static void warm_up_converter(nn_pipeline_t *p) {
 }
 
 nn_pipeline_t *nn_pipeline_create(const char *weights_path) {
+    if (!dfn_validate_weights(weights_path)) return NULL;
     nn_pipeline_t *p = calloc(1, sizeof(*p));
     if (!p) return NULL;
-    p->dfn = dfn_create(weights_path);
-    if (!p->dfn) {
+    p->weights_path = strdup(weights_path);
+    if (!p->weights_path) {
         free(p);
         return NULL;
     }
@@ -550,7 +593,7 @@ nn_pipeline_t *nn_pipeline_create(const char *weights_path) {
 void nn_pipeline_destroy(nn_pipeline_t *p) {
     if (!p) return;
     nn_pipeline_stop(p);
-    dfn_destroy(p->dfn);
+    free(p->weights_path);
     free(p);
 }
 
@@ -566,6 +609,7 @@ void nn_pipeline_set_channel(nn_pipeline_t *p, int channel) {
 
 OSStatus nn_pipeline_start(nn_pipeline_t *p, AudioObjectID mic, AudioObjectID visible, AudioObjectID engine) {
     nn_pipeline_stop(p);
+    if (p->mic_proc || p->engine_proc) return kAudioHardwareUnspecifiedError;
     p->hop_fill = 0;
     memset(p->raw_delay, 0, sizeof(p->raw_delay));
     p->raw_delay_i = 0;
@@ -578,6 +622,7 @@ OSStatus nn_pipeline_start(nn_pipeline_t *p, AudioObjectID mic, AudioObjectID vi
     atomic_store(&p->in_write_pos, 0);
     atomic_store(&p->in_read_pos, 0);
     atomic_store(&p->worker_stop, false);
+    atomic_store(&p->io_stopping, false);
 
     const Float64 rate = device_rate(mic);
     if (rate <= 0) return kAudioHardwareBadDeviceError;
@@ -595,6 +640,14 @@ OSStatus nn_pipeline_start(nn_pipeline_t *p, AudioObjectID mic, AudioObjectID vi
     const int burst = (int)((double)mic_frames * 48000.0 / rate + 0.5);
 
     OSStatus st = noErr;
+
+    if (!p->in_ring) {
+        p->in_ring = calloc(RING, sizeof(float));
+        if (!p->in_ring) {
+            st = kAudioHardwareUnspecifiedError;
+            goto fail;
+        }
+    }
 
     // Prefer direct shared memory when supported by the driver (eliminates Stillmic Engine IO).
     // Only fall back to Stillmic Engine when the driver does not advertise the SHM property (v1).
@@ -616,28 +669,42 @@ OSStatus nn_pipeline_start(nn_pipeline_t *p, AudioObjectID mic, AudioObjectID vi
             st = kAudioDeviceUnsupportedFormatError;
             goto fail;
         }
+        if (!p->ring) {
+            p->ring = calloc(RING, sizeof(float));
+            if (!p->ring) {
+                st = kAudioHardwareUnspecifiedError;
+                goto fail;
+            }
+        }
     } else if (visible) {
         st = kAudioHardwareBadDeviceError;
         goto fail;
     }
 
     // Spawn and pre-warm the dedicated inference thread BEFORE starting CoreAudio IO.
-    if (semaphore_create(mach_task_self(), &p->in_sem, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
-        st = kAudioHardwareUnspecifiedError;
-        goto fail;
+    if (!p->sems_init) {
+        if (semaphore_create(mach_task_self(), &p->in_sem, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+            st = kAudioHardwareUnspecifiedError;
+            goto fail;
+        }
+        if (semaphore_create(mach_task_self(), &p->ready_sem, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
+            semaphore_destroy(mach_task_self(), p->in_sem);
+            st = kAudioHardwareUnspecifiedError;
+            goto fail;
+        }
+        p->sems_init = true;
     }
-    if (semaphore_create(mach_task_self(), &p->ready_sem, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) {
-        semaphore_destroy(mach_task_self(), p->in_sem);
-        st = kAudioHardwareUnspecifiedError;
-        goto fail;
-    }
-    p->sems_init = true;
+    atomic_store_explicit(&p->worker_ready_ok, false, memory_order_relaxed);
     if (pthread_create(&p->worker, NULL, worker_main, p) != 0) {
         st = kAudioHardwareUnspecifiedError;
         goto fail;
     }
     p->worker_started = true;
     semaphore_wait(p->ready_sem);
+    if (!atomic_load_explicit(&p->worker_ready_ok, memory_order_acquire)) {
+        st = kAudioHardwareUnspecifiedError;
+        goto fail;
+    }
 
     st = AudioDeviceCreateIOProcID(mic, mic_io, p, &p->mic_proc);
     if (st != noErr) goto fail;
@@ -660,24 +727,46 @@ fail:
     return st;
 }
 
+static bool hal_teardown_ok(OSStatus st) {
+    return st == noErr || st == kAudioHardwareBadDeviceError || st == kAudioHardwareBadObjectError;
+}
+
 void nn_pipeline_stop(nn_pipeline_t *p) {
+    atomic_store_explicit(&p->io_stopping, true, memory_order_release);
+    bool io_detached = true;
+
     if (p->mic_proc) {
-        AudioDeviceStop(p->mic, p->mic_proc);
-        AudioDeviceDestroyIOProcID(p->mic, p->mic_proc);
-        p->mic_proc = NULL;
+        const OSStatus st1 = AudioDeviceStop(p->mic, p->mic_proc);
+        const OSStatus st2 = AudioDeviceDestroyIOProcID(p->mic, p->mic_proc);
+        if (hal_teardown_ok(st1) && hal_teardown_ok(st2)) {
+            p->mic_proc = NULL;
+        } else {
+            io_detached = false;
+        }
     }
     if (p->engine_proc) {
-        AudioDeviceStop(p->engine, p->engine_proc);
-        AudioDeviceDestroyIOProcID(p->engine, p->engine_proc);
-        p->engine_proc = NULL;
+        const OSStatus st1 = AudioDeviceStop(p->engine, p->engine_proc);
+        const OSStatus st2 = AudioDeviceDestroyIOProcID(p->engine, p->engine_proc);
+        if (hal_teardown_ok(st1) && hal_teardown_ok(st2)) {
+            p->engine_proc = NULL;
+        } else {
+            io_detached = false;
+        }
     }
+
+    // Wait briefly for any in-flight HAL callback to observe io_stopping and exit.
+    for (int i = 0; i < 200 && atomic_load_explicit(&p->io_inflight, memory_order_acquire) != 0; i++) {
+        usleep(1000);
+    }
+    const bool callbacks_quiesced = io_detached && atomic_load_explicit(&p->io_inflight, memory_order_acquire) == 0;
+
     if (p->worker_started) {
         atomic_store_explicit(&p->worker_stop, true, memory_order_release);
         semaphore_signal(p->in_sem);
         pthread_join(p->worker, NULL);
         p->worker_started = false;
     }
-    if (p->sems_init) {
+    if (p->sems_init && callbacks_quiesced) {
         semaphore_destroy(mach_task_self(), p->in_sem);
         semaphore_destroy(mach_task_self(), p->ready_sem);
         p->sems_init = false;
@@ -687,6 +776,23 @@ void nn_pipeline_stop(nn_pipeline_t *p) {
         AudioConverterDispose(p->converter);
         p->converter = NULL;
     }
-    p->mic = p->visible = p->engine = 0;
-    if (p->dfn) dfn_release_pages(p->dfn);
+    if (!p->mic_proc) p->mic = 0;
+    if (!p->engine_proc) p->engine = 0;
+    p->visible = 0;
+    // Only the worker thread touches p->dfn, so destroying it after pthread_join is always safe.
+    if (p->dfn) {
+        dfn_destroy(p->dfn);
+        p->dfn = NULL;
+    }
+    if (callbacks_quiesced) {
+        if (p->in_ring) {
+            free(p->in_ring);
+            p->in_ring = NULL;
+        }
+        if (p->ring) {
+            free(p->ring);
+            p->ring = NULL;
+        }
+    }
+    malloc_zone_pressure_relief(NULL, 0);
 }

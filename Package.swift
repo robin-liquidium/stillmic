@@ -5,9 +5,6 @@ let package = Package(
     name: "Stillmic",
     platforms: [.macOS("15.0")],
     products: [.executable(name: "Stillmic", targets: ["Stillmic"])],
-    dependencies: [
-        .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0"),
-    ],
     targets: [
         .target(
             name: "CDFN",
@@ -23,18 +20,23 @@ let package = Package(
                 .linkedFramework("CoreAudio"),
             ]
         ),
+        .target(
+            name: "StillmicCore",
+            path: "Sources/StillmicCore"
+        ),
         .executableTarget(
             name: "Stillmic",
-            dependencies: ["CDFN", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: ["CDFN", "StillmicCore"],
             path: "Sources/Stillmic",
             linkerSettings: [
+                .linkedFramework("Security"),
                 .linkedFramework("ServiceManagement"),
-                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+                .unsafeFlags(["-Xlinker", "-dead_strip"]),
             ]
         ),
         .testTarget(
             name: "CDFNTests",
-            dependencies: ["CDFN"],
+            dependencies: ["CDFN", "StillmicCore"],
             path: "Tests/CDFNTests",
             exclude: ["Fixtures"]
         ),

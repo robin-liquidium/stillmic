@@ -7,7 +7,7 @@ import plistlib
 import shutil
 import subprocess
 from pathlib import Path
-from sparkle import embed_and_sign, plist_settings
+from sparkle import plist_settings
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "dist" / "release"
@@ -100,9 +100,8 @@ def package() -> Path:
     with (APP / "Contents" / "Info.plist").open("wb") as output:
         plistlib.dump(info, output)
 
-    # Inside out: driver and Sparkle first, the app last.
+    # Inside out: driver first, the app last.
     build_driver(resources, identity)
-    embed_and_sign(APP, identity)
     run("codesign", "--force", *signing_options(identity), "--sign", identity, "--entitlements", ROOT / "entitlements.plist", APP)
     run("codesign", "--verify", "--deep", "--strict", APP)
     if identity != "-" and identity != DEVELOPER_ID:

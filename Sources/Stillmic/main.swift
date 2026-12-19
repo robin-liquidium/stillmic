@@ -1,15 +1,19 @@
 import AppKit
-import AVFAudio
 import CDFN
 import CoreAudio
 import Darwin
+import ObjectiveC
 import ServiceManagement
-import Sparkle
 
 private let visibleUID = "Stillmic:visible:48k2ch"
 private let engineUID = "Stillmic:engine:48k2ch"
 private let installedDriver = "/Library/Audio/Plug-Ins/HAL/Stillmic.driver"
 private let releaseTeamID = "5S5288W3R7"
+
+// Run out-of-process updater worker / atomic applier before touching AppKit or CoreAudio.
+if let helperExitCode = UpdateService.runHelperIfRequested(arguments: CommandLine.arguments) {
+    exit(helperExitCode)
+}
 
 // `--no-audio` shows the menu without touching audio devices or login items, for UI and memory checks.
 private let noAudio = CommandLine.arguments.contains("--no-audio")
@@ -113,29 +117,144 @@ private func inputDevices() -> [Mic] {
     }
 }
 
-private func isRunningSomewhere(_ id: AudioObjectID) -> Bool {
+private func isRunningSomewhere(_ id: AudioObjectID, unknownDefault: Bool = false) -> Bool {
     guard id != 0 else { return false }
     var a = address(kAudioDevicePropertyDeviceIsRunningSomewhere)
     var value: UInt32 = 0
     var n = UInt32(MemoryLayout<UInt32>.size)
-    return AudioObjectGetPropertyData(id, &a, 0, nil, &n, &value) == noErr && value != 0
+    let st = AudioObjectGetPropertyData(id, &a, 0, nil, &n, &value)
+    if st != noErr {
+        return unknownDefault && isAlive(id)
+    }
+    return value != 0
 }
 
-private func isMicPermissionDenied() -> Bool {
-    AVAudioApplication.shared.recordPermission == .denied
+private enum MicPermission {
+    case undetermined
+    case denied
+    case granted
+}
+
+// Lazily dlopen AVFAudio only when checking or requesting permission so AVFAudio and its
+// Swift audio/media overlays never load while Stillmic is idle.
+private var avfAudioLoaded = false
+private func avAudioApplicationClass() -> AnyClass? {
+    if !avfAudioLoaded {
+        avfAudioLoaded = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_LAZY) != nil
+    }
+    return NSClassFromString("AVAudioApplication")
+}
+
+private func micPermissionStatus() -> MicPermission {
+    guard let cls = avAudioApplicationClass() else { return .granted }
+    let sharedSel = NSSelectorFromString("sharedInstance")
+    let permSel = NSSelectorFromString("recordPermission")
+    guard let sharedMethod = class_getClassMethod(cls, sharedSel),
+          let app = unsafeBitCast(
+              method_getImplementation(sharedMethod),
+              to: (@convention(c) (AnyClass, Selector) -> AnyObject?).self
+          )(cls, sharedSel),
+          let permMethod = class_getInstanceMethod(cls, permSel) else { return .granted }
+    let perm = unsafeBitCast(
+        method_getImplementation(permMethod),
+        to: (@convention(c) (AnyObject, Selector) -> Int).self
+    )(app, permSel)
+    switch perm {
+    case 0x64656e79: // 'deny'
+        return .denied
+    case 0x756e6474: // 'undt'
+        return .undetermined
+    default:         // 'grnt' (0x67726e74)
+        return .granted
+    }
+}
+
+private func requestMicPermission(_ completion: @escaping (Bool) -> Void) {
+    guard let cls = avAudioApplicationClass() else {
+        completion(false)
+        return
+    }
+    let reqSel = NSSelectorFromString("requestRecordPermissionWithCompletionHandler:")
+    guard let method = class_getClassMethod(cls, reqSel) else {
+        completion(false)
+        return
+    }
+    let fn = unsafeBitCast(
+        method_getImplementation(method),
+        to: (@convention(c) (AnyClass, Selector, @escaping @convention(block) (Bool) -> Void) -> Void).self
+    )
+    fn(cls, reqSel) { granted in
+        DispatchQueue.main.async { completion(granted) }
+    }
+}
+
+// MARK: - Status bar icons (pure CoreGraphics template bitmaps; avoids SFSymbols/CoreSVG/CoreGlyphs)
+
+private func makeWaveformIcon(slashed: Bool) -> NSImage {
+    let px = 36
+    let ctx = CGContext(
+        data: nil,
+        width: px,
+        height: px,
+        bitsPerComponent: 8,
+        bytesPerRow: px,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue
+    )!
+    ctx.setAllowsAntialiasing(true)
+    ctx.setShouldAntialias(true)
+    ctx.setLineCap(.round)
+    ctx.setStrokeColor(gray: 1, alpha: 1)
+    ctx.setLineWidth(2.6)
+
+    // 5 balanced vertical waveform bars centered in a 36x36 @2x canvas (18x18 pt).
+    let bars: [(CGFloat, CGFloat)] = [
+        (7.5, 6.0),
+        (12.75, 14.0),
+        (18.0, 22.0),
+        (23.25, 14.0),
+        (28.5, 6.0),
+    ]
+    for (x, h) in bars {
+        let half = h * 0.5
+        ctx.move(to: CGPoint(x: x, y: 18.0 - half))
+        ctx.addLine(to: CGPoint(x: x, y: 18.0 + half))
+    }
+    ctx.strokePath()
+
+    if slashed {
+        // Clear a crisp channel along the diagonal, then draw the slash bar.
+        ctx.setBlendMode(.clear)
+        ctx.setLineWidth(5.4)
+        ctx.move(to: CGPoint(x: 6.5, y: 29.5))
+        ctx.addLine(to: CGPoint(x: 29.5, y: 6.5))
+        ctx.strokePath()
+
+        ctx.setBlendMode(.normal)
+        ctx.setStrokeColor(gray: 1, alpha: 1)
+        ctx.setLineWidth(2.6)
+        ctx.move(to: CGPoint(x: 6.5, y: 29.5))
+        ctx.addLine(to: CGPoint(x: 29.5, y: 6.5))
+        ctx.strokePath()
+    }
+
+    let cg = ctx.makeImage()!
+    let img = NSImage(cgImage: cg, size: NSSize(width: 18, height: 18))
+    img.isTemplate = true
+    img.accessibilityDescription = "Stillmic"
+    return img
 }
 
 // MARK: - App
 
-final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpdaterDelegate {
+final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let defaults = UserDefaults.standard
     private let pipeline: OpaquePointer
     private var statusItem: NSStatusItem!
-    private var updater: SPUStandardUpdaterController?
-    private var pendingUpdateRelaunch: (() -> Void)?
+    private var updater: UpdateService?
 
-    private let iconEnabled = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Stillmic")
-    private let iconDisabled = NSImage(systemSymbolName: "waveform.slash", accessibilityDescription: "Stillmic")
+    private lazy var iconEnabled = makeWaveformIcon(slashed: false)
+    private lazy var iconDisabled = makeWaveformIcon(slashed: true)
     private var lastIconState: (enabled: Bool, active: Bool)?
 
     private var visible = AudioObjectID(0)
@@ -144,6 +263,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
     private var failed = false
     private var retryScheduled = false
     private var retryAttempts = 0
+    private var menuOpen = false
 
     private var visibleListener: AudioObjectPropertyListenerBlock?
     private var visibleBufferListener: AudioObjectPropertyListenerBlock?
@@ -163,21 +283,31 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Avoid accumulating Sparkle/CFNetwork HTTP cache files (Cache.db-wal) and FDs.
-        URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
-
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
         if !CommandLine.arguments.contains("--no-updater") {
-            updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
+            let service = UpdateService(defaults: defaults, isCallActive: { [weak self] in
+                self?.isCallActive ?? false
+            })
+            service.start()
+            updater = service
         }
-        if noAudio { return updateIcon() }
+        if noAudio {
+            updateIcon()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                malloc_zone_pressure_relief(nil, 0)
+            }
+            return
+        }
 
         // Stillmic is silent while this app isn't running, and idling costs nothing, so start at
-        // login by default. Done once, so turning it off in the menu sticks.
-        if defaults.object(forKey: "loginConfigured") == nil {
+        // login by default. Done once, so turning it off in the menu sticks. Skip when launched
+        // directly from a mounted DMG or App Translocation so we never register a transient path.
+        let bundlePath = Bundle.main.bundleURL.path
+        let isTransientPath = bundlePath.hasPrefix("/Volumes/") || bundlePath.contains("/AppTranslocation/")
+        if !isTransientPath, defaults.object(forKey: "loginConfigured") == nil {
             let service = SMAppService.mainApp
             if service.status == .enabled || service.status == .requiresApproval {
                 defaults.set(true, forKey: "loginConfigured")
@@ -219,37 +349,32 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
                     detail: "This update includes a newer Stillmic microphone. Until you update it, the app keeps using the older one. You can also do it later from the menu bar.",
                     action: "Update", cancel: "Later")
             }
+        } else if installed != nil, defaults.object(forKey: "micPermissionRequested") == nil {
+            DispatchQueue.main.async { [weak self] in self?.promptMicPermissionIfUndetermined() }
         }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let updater, !updater.shouldTerminateNow() {
+            return .terminateCancel
+        }
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updater?.stop()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         removeSystemListeners()
         stopAudio()
+        updater?.installStagedUpdateOnQuit()
     }
 
     private var isCallActive: Bool {
-        activeMic != nil || (visible != 0 && isRunningSomewhere(visible))
-    }
-
-    // Never kill Stillmic mid-call when Sparkle finishes downloading an automatic or manual update.
-    func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
-                 untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
-        guard isCallActive else { return false }
-        pendingUpdateRelaunch = installHandler
-        return true
-    }
-
-    // With SUAutomaticallyUpdate=true, Sparkle installs on quit unless we take control here.
-    // Install immediately while idle, or defer until the active call ends.
-    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
-                 immediateInstallationBlock immediateInstallHandler: @escaping () -> Void) -> Bool {
-        if isCallActive {
-            pendingUpdateRelaunch = immediateInstallHandler
-        } else {
-            DispatchQueue.main.async(execute: immediateInstallHandler)
-        }
-        return true
+        activeMic != nil || (visible != 0 && isRunningSomewhere(visible, unknownDefault: true))
     }
 
     private func registerSystemListeners() {
@@ -344,10 +469,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
             startAudio(wanted, engine: engine)
         } else {
             malloc_zone_pressure_relief(nil, 0)
-            if !isCallActive, let install = pendingUpdateRelaunch {
-                pendingUpdateRelaunch = nil
-                DispatchQueue.main.async(execute: install)
-            }
+            updater?.applyPendingUpdateIfIdle()
         }
         updateIcon()
     }
@@ -456,19 +578,29 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         button.appearsDisabled = !active
     }
 
-    // MARK: Menu, built only when opened
+    // MARK: Menu, built only when opened and torn down on close
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuOpen = true
+    }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let status = NSMenuItem(title: statusText(), action: nil, keyEquivalent: "")
+        let permission = micPermissionStatus()
+        let status = NSMenuItem(title: statusText(permission: permission), action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
-        if isMicPermissionDenied() {
+        if permission == .denied {
             let privacy = NSMenuItem(title: "Open Microphone Settings…",
                                      action: #selector(openMicrophoneSettings), keyEquivalent: "")
             privacy.target = self
             menu.addItem(privacy)
+        } else if permission == .undetermined {
+            let grant = NSMenuItem(title: "Grant Microphone Access…",
+                                   action: #selector(requestMicrophoneAccess), keyEquivalent: "")
+            grant.target = self
+            menu.addItem(grant)
         }
         menu.addItem(.separator())
 
@@ -527,8 +659,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         addDriverItems(to: menu)
         if let updater {
             let check = NSMenuItem(title: "Check for Updates…",
-                                   action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
-            check.target = updater
+                                   action: #selector(checkForUpdates), keyEquivalent: "")
+            check.target = self
+            check.isEnabled = updater.canCheckForUpdates
             menu.addItem(check)
         }
 
@@ -536,13 +669,41 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         menu.addItem(NSMenuItem(title: "Quit Stillmic", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
-    private func statusText() -> String {
+    func menuDidClose(_ menu: NSMenu) {
+        menuOpen = false
+        // Defer teardown past the current turn so AppKit dispatches the clicked item's action first.
+        DispatchQueue.main.async { [weak self, weak menu] in
+            guard let self, !self.menuOpen, let menu else { return }
+            menu.removeAllItems()
+            malloc_zone_pressure_relief(nil, 0)
+        }
+    }
+
+    @objc private func checkForUpdates() {
+        updater?.checkForUpdates()
+    }
+
+    private func statusText(permission: MicPermission) -> String {
         if visible == 0 { return "Stillmic Mic is not installed" }
-        if isMicPermissionDenied() { return "Microphone access denied" }
+        if permission == .denied { return "Microphone access denied" }
+        if permission == .undetermined { return "Microphone access needed" }
         if failed { return "Could not start audio" }
         if let activeMic { return (enabled ? "Cleaning " : "Passing through ") + activeMic.name }
         if isRunningSomewhere(visible) && preferredMic() == nil { return "No microphone available" }
         return "Idle: no app is using Stillmic"
+    }
+
+    private func promptMicPermissionIfUndetermined() {
+        defaults.set(true, forKey: "micPermissionRequested")
+        guard micPermissionStatus() == .undetermined else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        requestMicPermission { [weak self] _ in
+            self?.sync()
+        }
+    }
+
+    @objc private func requestMicrophoneAccess() {
+        promptMicPermissionIfUndetermined()
     }
 
     // MARK: Virtual mic
@@ -588,18 +749,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         #else
         let verifyCmd = "/usr/bin/codesign --verify --strict \(staged)"
         #endif
-        runPrivileged("/bin/mkdir -p \(shellQuote(hal)) && /bin/rm -rf \(staged) \(backup)"
+        if runPrivileged("/bin/mkdir -p \(shellQuote(hal)) && /bin/rm -rf \(staged) \(backup)"
             + " && /usr/bin/ditto \(shellQuote(source)) \(staged)"
             + " && /usr/sbin/chown -R root:wheel \(staged) && (/usr/bin/xattr -dr com.apple.quarantine \(staged) || true)"
             + " && { \(verifyCmd) || { /bin/rm -rf \(staged); exit 1; }; }"
             + " && (if [ -e \(dest) ]; then /bin/mv \(dest) \(backup); fi)"
             + " && { /bin/mv \(staged) \(dest) || { if [ -e \(backup) ]; then /bin/mv \(backup) \(dest); fi; exit 1; }; }"
-            + " && /bin/rm -rf \(backup) && (/usr/bin/killall coreaudiod || true)")
+            + " && /bin/rm -rf \(backup) && (/usr/bin/killall coreaudiod || true)") {
+            // Request mic permission right after driver setup so the first call never hits a hidden TCC prompt.
+            promptMicPermissionIfUndetermined()
+        }
     }
 
     @objc private func uninstallDriver() {
         guard confirm("Uninstall Stillmic Mic?", detail: nil, action: "Uninstall", cancel: "Cancel") else { return }
-        runPrivileged("/bin/rm -rf \(shellQuote(installedDriver)) && (/usr/bin/killall coreaudiod || true)")
+        _ = runPrivileged("/bin/rm -rf \(shellQuote(installedDriver)) && (/usr/bin/killall coreaudiod || true)")
     }
 
     private func confirm(_ title: String, detail: String?, action: String, cancel: String) -> Bool {
@@ -612,7 +776,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
             + "and browser tabs may need reloading."
         alert.addButton(withTitle: action)
         alert.addButton(withTitle: cancel)
-        return alert.runModal() == .alertFirstButtonReturn
+        let accepted = alert.runModal() == .alertFirstButtonReturn
+        malloc_zone_pressure_relief(nil, 0)
+        return accepted
     }
 
     private func shellQuote(_ value: String) -> String {
@@ -620,7 +786,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
     }
 
     // Run AppleScript out-of-process so OSA/Carbon frameworks don't permanently add ~15 MB to Stillmic's RAM.
-    private func runPrivileged(_ command: String) {
+    @discardableResult
+    private func runPrivileged(_ command: String) -> Bool {
         let escaped = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -637,15 +804,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
             process.waitUntilExit()
         } catch {
             showError("That didn't work", detail: error.localizedDescription)
-            return
+            return false
         }
-        guard process.terminationStatus != 0 else { return }
+        guard process.terminationStatus != 0 else { return true }
         let message = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Unknown error"
         // -128 means the person cancelled the password prompt.
         if !message.contains("(-128)") {
             showError("That didn't work", detail: message)
         }
+        return false
     }
 
     private func showError(_ title: String, detail: String) {
@@ -653,6 +821,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate, SPUUpda
         alert.messageText = title
         alert.informativeText = detail
         alert.runModal()
+        malloc_zone_pressure_relief(nil, 0)
     }
 
     @objc private func openMicrophoneSettings() {

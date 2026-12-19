@@ -13,6 +13,7 @@ from xml.etree import ElementTree
 from pathlib import Path
 from typing import Optional
 
+from dmg import build_dmg, verify_dmg_layout
 from package_app import APP, OUT, ROOT, package
 from sparkle import tool
 
@@ -265,15 +266,9 @@ def advance(tag: str) -> None:
         upload(tag, app_zip)
         state["app_zip"] = {"file": app_zip.name, "sha256": sha(app_zip)}
 
-        staging = OUT / "dmg-stage"
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir()
-        call("ditto", APP, staging / APP.name)
-        (staging / "Applications").symlink_to("/Applications")
         dmg = OUT / "submission-dmg.dmg"
-        dmg.unlink(missing_ok=True)
-        call("hdiutil", "create", "-volname", "Stillmic", "-srcfolder", staging, "-format", "UDZO", dmg)
-        call("codesign", "--timestamp", "--sign", os.environ["SIGNING_IDENTITY"], dmg)
+        build_dmg(APP, dmg, signing_identity=os.environ["SIGNING_IDENTITY"])
+        verify_dmg_layout(dmg)
         upload(tag, dmg)
         submit(tag, state, "dmg", dmg)
     if state["phase"] == "dmg_pending":

@@ -44,6 +44,8 @@ final class DFNTests: XCTestCase {
     func testRejectsWrongWeightsFile() {
         XCTAssertNil(dfn_create(#filePath))
         XCTAssertNil(dfn_create("/nonexistent"))
+        XCTAssertNil(nn_pipeline_create(#filePath))
+        XCTAssertNil(nn_pipeline_create("/nonexistent"))
     }
 
     /// Aggressive uses libDF's default thresholds, so it must match the reference implementation.
@@ -185,5 +187,28 @@ final class DFNTests: XCTestCase {
         // Single consumer pull should snap back near target_fill instead of taking minutes.
         XCTAssertEqual(nn_pipeline_pull_stereo(p, &stereo, Int32(hop)), 0)
         XCTAssertLessThanOrEqual(nn_pipeline_ring_fill(p), 1080)
+    }
+
+    func testLazyAVAudioApplicationRecordPermissionSelectorExists() throws {
+        XCTAssertNotNil(dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_LAZY))
+        let cls: AnyClass = try XCTUnwrap(NSClassFromString("AVAudioApplication"))
+        let sharedSel = NSSelectorFromString("sharedInstance")
+        let permSel = NSSelectorFromString("recordPermission")
+        let reqSel = NSSelectorFromString("requestRecordPermissionWithCompletionHandler:")
+        let sharedMethod = try XCTUnwrap(class_getClassMethod(cls, sharedSel))
+        XCTAssertNotNil(class_getClassMethod(cls, reqSel))
+        let app = try XCTUnwrap(
+            unsafeBitCast(
+                method_getImplementation(sharedMethod),
+                to: (@convention(c) (AnyClass, Selector) -> AnyObject?).self
+            )(cls, sharedSel)
+        )
+        let permMethod = try XCTUnwrap(class_getInstanceMethod(cls, permSel))
+        let perm = unsafeBitCast(
+            method_getImplementation(permMethod),
+            to: (@convention(c) (AnyObject, Selector) -> Int).self
+        )(app, permSel)
+        // 'undt' (0x756e6474), 'deny' (0x64656e79), or 'grnt' (0x67726e74)
+        XCTAssertTrue([0x756e6474, 0x64656e79, 0x67726e74].contains(perm), "Unexpected recordPermission raw value: \(perm)")
     }
 }

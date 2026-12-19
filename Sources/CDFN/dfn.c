@@ -649,11 +649,18 @@ static void take_block(const float **p, block_t *k) {
     k->b = take(p, CH);
 }
 
-dfn_t *dfn_create(const char *path) {
+bool dfn_validate_weights(const char *path) {
+    if (!path) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == WEIGHT_FLOATS * (off_t)sizeof(float);
+}
+
+dfn_t *dfn_create_unwarmed(const char *path) {
+    if (!path) return NULL;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size != WEIGHT_FLOATS * (off_t)sizeof(float)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != WEIGHT_FLOATS * (off_t)sizeof(float)) {
         close(fd);
         return NULL;
     }
@@ -729,8 +736,14 @@ dfn_t *dfn_create(const char *path) {
         d->window[i] = (float)sin(0.5 * M_PI * s * s);
     }
     erb_bands(d->erb_w);
-    // Worker threads would block the audio thread on their wake-ups.
     dfn_reset(d);
+    return d;
+}
+
+dfn_t *dfn_create(const char *path) {
+    dfn_t *d = dfn_create_unwarmed(path);
+    if (!d) return NULL;
+    // Worker threads would block the audio thread on their wake-ups.
     dfn_warm_up(d);
     return d;
 }
