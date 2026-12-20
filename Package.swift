@@ -40,5 +40,10 @@ let package = Package(
             path: "Tests/CDFNTests",
             exclude: ["Fixtures"]
         ),
+        .testTarget(
+            name: "StillmicUITests",
+            dependencies: ["Stillmic", "StillmicCore"],
+            path: "Tests/StillmicUITests"
+        ),
     ]
 )
