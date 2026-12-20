@@ -1,6 +1,6 @@
 # Measurements
 
-Goal: microphone noise removal only, with the lowest CPU and RAM possible on an M4 Pro. Everything else was removed.
+Goal: microphone noise removal only, with the lowest CPU and RAM possible on Apple silicon. Everything else was removed.
 
 Base commit: `b5844a8` (NoNoise-Mac v1.5.1), the "Stock 1.5.1" column below.
 
@@ -13,7 +13,7 @@ Base commit: `b5844a8` (NoNoise-Mac v1.5.1), the "Stock 1.5.1" column below.
 
 ## Measurements
 
-M4 Pro on battery. 60 s test clip: text-to-speech with synthetic fan, hum and click noise. CPU is % of one core.
+Apple silicon Mac on battery. 60 s test clip: text-to-speech with synthetic fan, hum and click noise. CPU is % of one core.
 
 | Test | Stock 1.5.1 | Now |
 |---|---|---|
