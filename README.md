@@ -42,7 +42,7 @@ Stillmic starts at login by default, because the Stillmic mic is silent while th
 
 ## How light is it?
 
-Measured on one M4 Pro on battery. The live CPU figures below are percent of one core.
+Measured on an Apple silicon Mac on battery. The live CPU figures below are percent of one core.
 
 | | Stillmic |
 |---|---|
