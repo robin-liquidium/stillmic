@@ -48,6 +48,7 @@ Measured on an Apple silicon Mac on battery. The live CPU figures below are perc
 |---|---|
 | CPU during a real call | about 6–10% |
 | Memory during a real call | about 23 MB |
+| Memory when no app is using the mic | about 12 MB |
 | CPU when no app is using the mic | 0.0% |
 | Latency, mic to app, including the model's 30 ms | about 80 ms |
 
@@ -57,7 +58,7 @@ The engine matches the official DeepFilterNet implementation to within a couple 
 
 ## Privacy and permissions
 
-Stillmic has no network code of its own. Its only network activity is checking for and downloading updates through Sparkle.
+Stillmic’s only network activity is checking for and downloading Ed25519-signed updates from GitHub via its out-of-process updater.
 
 - **Microphone:** to read your real mic. It's only open while an app is using the Stillmic mic.
 - **Administrator password:** only to install, update or remove the virtual mic, which lives in `/Library/Audio/Plug-Ins/HAL`.
@@ -110,7 +111,7 @@ The website is in `website/`, built with Astro and deployed as a Cloudflare Work
 
 Stillmic began as a fork of [NoNoise-Mac](https://github.com/ivalsaraj/NoNoise-Mac) by ivalsaraj, which itself grew from [MetalVoice](https://github.com/Ghostkwebb/MetalVoice) by Ghostkwebb. The idea of a menu bar app feeding a virtual mic comes from them, and the driver in `Driver/` is NoNoise-Mac's, renamed. The app and audio path have since been rewritten.
 
-Noise removal is [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter, using its official DeepFilterNet3 weights under the MIT license. Updates use [Sparkle](https://sparkle-project.org). Full notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Noise removal is [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter, using its official DeepFilterNet3 weights under the MIT license. Full notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Stillmic isn't affiliated with any of these projects.
 
