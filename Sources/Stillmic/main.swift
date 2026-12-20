@@ -53,7 +53,7 @@ private func device(uid: String) -> AudioObjectID {
     return st == noErr ? id : 0
 }
 
-private struct Mic {
+struct Mic {
     let id: AudioObjectID
     let uid: String
     let name: String
@@ -129,7 +129,7 @@ private func isRunningSomewhere(_ id: AudioObjectID, unknownDefault: Bool = fals
     return value != 0
 }
 
-private enum MicPermission {
+enum MicPermission {
     case undetermined
     case denied
     case granted
@@ -190,7 +190,7 @@ private func requestMicPermission(_ completion: @escaping (Bool) -> Void) {
 
 // MARK: - Status bar icons (pure CoreGraphics template bitmaps; avoids SFSymbols/CoreSVG/CoreGlyphs)
 
-private func makeWaveformIcon(slashed: Bool) -> NSImage {
+func makeWaveformIcon(slashed: Bool) -> NSImage {
     let px = 36
     let ctx = CGContext(
         data: nil,
@@ -248,9 +248,9 @@ private func makeWaveformIcon(slashed: Bool) -> NSImage {
 // MARK: - App
 
 final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private let defaults = UserDefaults.standard
-    private let pipeline: OpaquePointer
-    private var statusItem: NSStatusItem!
+    private let defaults: UserDefaults
+    private let pipeline: OpaquePointer?
+    private var statusItem: NSStatusItem?
     private var updater: UpdateService?
 
     private lazy var iconEnabled = makeWaveformIcon(slashed: false)
@@ -278,15 +278,27 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { defaults.set(newValue, forKey: "enabled") }
     }
 
-    init(pipeline: OpaquePointer) {
+    init(pipeline: OpaquePointer?, defaults: UserDefaults = .standard) {
         self.pipeline = pipeline
+        self.defaults = defaults
+    }
+
+    func configureStateForTesting(
+        visibleInstalled: Bool,
+        activeMic: Mic? = nil,
+        failed: Bool = false
+    ) {
+        self.visible = visibleInstalled ? 1 : 0
+        self.activeMic = activeMic
+        self.failed = failed
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.delegate = self
-        statusItem.menu = menu
+        item.menu = menu
+        statusItem = item
         if !CommandLine.arguments.contains("--no-updater") {
             let service = UpdateService(defaults: defaults, isCallActive: { [weak self] in
                 self?.isCallActive ?? false
@@ -321,7 +333,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        nn_pipeline_set_enabled(pipeline, enabled)
+        if let pipeline {
+            nn_pipeline_set_enabled(pipeline, enabled)
+        }
         registerSystemListeners()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
@@ -488,8 +502,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startAudio(_ mic: Mic, engine: AudioObjectID) {
-        nn_pipeline_set_channel(pipeline, Int32(selectedChannel(for: mic)))
-        failed = (visible == 0 && engine == 0) || nn_pipeline_start(pipeline, mic.id, visible, engine) != noErr
+        if let pipeline {
+            nn_pipeline_set_channel(pipeline, Int32(selectedChannel(for: mic)))
+            failed = (visible == 0 && engine == 0) || nn_pipeline_start(pipeline, mic.id, visible, engine) != noErr
+        } else {
+            failed = true
+        }
         guard !failed else {
             scheduleRetry()
             return
@@ -507,7 +525,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AudioObjectAddPropertyListenerBlock(mic.id, &aliveAddr, .main, micBlock)
         AudioObjectAddPropertyListenerBlock(mic.id, &micBufAddr, .main, micBlock)
 
-        if nn_pipeline_using_shm(pipeline), visible != 0 {
+        if let pipeline, nn_pipeline_using_shm(pipeline), visible != 0 {
             let visBufBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.restartAudio() }
             visibleBufferListener = visBufBlock
             var visBufAddr = address(kAudioDevicePropertyBufferFrameSize, kAudioObjectPropertyScopeInput)
@@ -547,7 +565,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         activeMic = nil
         activeEngine = 0
         failed = false
-        nn_pipeline_stop(pipeline)
+        if let pipeline {
+            nn_pipeline_stop(pipeline)
+        }
     }
 
     /// Another app may hold the mic exclusively, and its release raises no event to wake us.
@@ -573,7 +593,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let active = activeMic != nil
         if let last = lastIconState, last.enabled == enabled, last.active == active { return }
         lastIconState = (enabled, active)
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         button.image = enabled ? iconEnabled : iconDisabled
         button.appearsDisabled = !active
     }
@@ -585,9 +605,29 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        let installed = driverVersion(at: URL(fileURLWithPath: installedDriver))
+        let bundled = Bundle.main.url(forResource: "Stillmic", withExtension: "driver").flatMap(driverVersion(at:))
+        let availableMics = inputDevices()
+        populateMenu(
+            menu,
+            permission: micPermissionStatus(),
+            availableMics: availableMics,
+            selectedMic: preferredMic(),
+            installedDriverVersion: installed,
+            bundledDriverVersion: bundled
+        )
+    }
+
+    func populateMenu(
+        _ menu: NSMenu,
+        permission: MicPermission,
+        availableMics: [Mic],
+        selectedMic: Mic?,
+        installedDriverVersion: Int?,
+        bundledDriverVersion: Int?
+    ) {
         menu.removeAllItems()
 
-        let permission = micPermissionStatus()
         let status = NSMenuItem(title: statusText(permission: permission), action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
@@ -610,8 +650,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(toggle)
 
         let mics = NSMenu()
-        let availableMics = inputDevices()
-        let selectedMic = preferredMic()
         let current = selectedMic?.uid
         if availableMics.isEmpty {
             let none = NSMenuItem(title: "No microphones found", action: nil, keyEquivalent: "")
@@ -656,7 +694,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(login)
 
         menu.addItem(.separator())
-        addDriverItems(to: menu)
+        addDriverItems(to: menu, installed: installedDriverVersion, bundled: bundledDriverVersion)
         if let updater {
             let check = NSMenuItem(title: "Check for Updates…",
                                    action: #selector(checkForUpdates), keyEquivalent: "")
@@ -714,9 +752,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return Int(raw)
     }
 
-    private func addDriverItems(to menu: NSMenu) {
-        let installed = driverVersion(at: URL(fileURLWithPath: installedDriver))
-        let bundled = Bundle.main.url(forResource: "Stillmic", withExtension: "driver").flatMap(driverVersion(at:))
+    private func addDriverItems(to menu: NSMenu, installed: Int?, bundled: Int?) {
         if let bundled, installed == nil || installed! < bundled {
             let title = installed == nil ? "Install Stillmic Mic…" : "Update Stillmic Mic…"
             let item = NSMenuItem(title: title, action: #selector(installDriver), keyEquivalent: "")
@@ -832,7 +868,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleEnabled() {
         enabled.toggle()
-        nn_pipeline_set_enabled(pipeline, enabled)
+        if let pipeline {
+            nn_pipeline_set_enabled(pipeline, enabled)
+        }
         updateIcon()
     }
 
@@ -845,7 +883,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectChannel(_ sender: NSMenuItem) {
         guard let pair = sender.representedObject as? (String, Int) else { return }
         setSelectedChannel(pair.1, for: pair.0)
-        if activeMic?.uid == pair.0 {
+        if activeMic?.uid == pair.0, let pipeline {
             nn_pipeline_set_channel(pipeline, Int32(pair.1))
         }
     }
