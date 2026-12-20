@@ -608,13 +608,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let installed = driverVersion(at: URL(fileURLWithPath: installedDriver))
         let bundled = Bundle.main.url(forResource: "Stillmic", withExtension: "driver").flatMap(driverVersion(at:))
         let availableMics = inputDevices()
+        let selected = preferredMic()
         populateMenu(
             menu,
             permission: micPermissionStatus(),
             availableMics: availableMics,
-            selectedMic: preferredMic(),
+            selectedMic: selected,
             installedDriverVersion: installed,
-            bundledDriverVersion: bundled
+            bundledDriverVersion: bundled,
+            visibleRunning: isRunningSomewhere(visible)
         )
     }
 
@@ -624,11 +626,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         availableMics: [Mic],
         selectedMic: Mic?,
         installedDriverVersion: Int?,
-        bundledDriverVersion: Int?
+        bundledDriverVersion: Int?,
+        visibleRunning: Bool = false
     ) {
         menu.removeAllItems()
 
-        let status = NSMenuItem(title: statusText(permission: permission), action: nil, keyEquivalent: "")
+        let status = NSMenuItem(
+            title: statusText(
+                permission: permission,
+                hasPreferredMic: selectedMic != nil,
+                visibleRunning: visibleRunning
+            ),
+            action: nil,
+            keyEquivalent: ""
+        )
         status.isEnabled = false
         menu.addItem(status)
         if permission == .denied {
@@ -721,13 +732,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater?.checkForUpdates()
     }
 
-    private func statusText(permission: MicPermission) -> String {
+    private func statusText(permission: MicPermission, hasPreferredMic: Bool, visibleRunning: Bool) -> String {
         if visible == 0 { return "Stillmic Mic is not installed" }
         if permission == .denied { return "Microphone access denied" }
         if permission == .undetermined { return "Microphone access needed" }
         if failed { return "Could not start audio" }
         if let activeMic { return (enabled ? "Cleaning " : "Passing through ") + activeMic.name }
-        if isRunningSomewhere(visible) && preferredMic() == nil { return "No microphone available" }
+        if visibleRunning && !hasPreferredMic { return "No microphone available" }
         return "Idle: no app is using Stillmic"
     }
 

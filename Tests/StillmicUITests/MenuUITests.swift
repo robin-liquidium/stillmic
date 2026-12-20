@@ -118,7 +118,31 @@ final class MenuUITests: XCTestCase {
         let updatedChannels = try XCTUnwrap(menu.items.first { $0.title == "Input Channel" }?.submenu)
         XCTAssertEqual(updatedChannels.items[2].state, .on)
 
-        // 4. Closing the menu tears down items on the next main turn to keep idle RAM flat.
+        // 4. Idle states (with and without an available mic) never touch live CoreAudio.
+        controller.configureStateForTesting(visibleInstalled: true, activeMic: nil, failed: false)
+        controller.populateMenu(
+            menu,
+            permission: .granted,
+            availableMics: [builtInMic],
+            selectedMic: builtInMic,
+            installedDriverVersion: 4,
+            bundledDriverVersion: 4,
+            visibleRunning: false
+        )
+        XCTAssertEqual(menu.items.first?.title, "Idle: no app is using Stillmic")
+
+        controller.populateMenu(
+            menu,
+            permission: .granted,
+            availableMics: [],
+            selectedMic: nil,
+            installedDriverVersion: 4,
+            bundledDriverVersion: 4,
+            visibleRunning: true
+        )
+        XCTAssertEqual(menu.items.first?.title, "No microphone available")
+
+        // 5. Closing the menu tears down items on the next main turn to keep idle RAM flat.
         controller.menuWillOpen(menu)
         controller.menuDidClose(menu)
         let exp = expectation(description: "menu torn down after close")
